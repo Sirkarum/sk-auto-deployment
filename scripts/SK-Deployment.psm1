@@ -3753,6 +3753,58 @@ function Invoke-SKDeploymentReconciliation {
     }
 }
 
+<#
+.SYNOPSIS
+    Retrieves the current SK Auto Deployment package version.
+
+.DESCRIPTION
+    Reads the centralized VERSION file located in the
+    package root directory.
+
+    Validates the version against the supported
+    MAJOR.MINOR.PATCH version format.
+
+    The package version is independent of the persistent
+    synchronization state schema version.
+
+.OUTPUTS
+    System.String
+
+.EXAMPLE
+    Get-SKDeploymentVersion
+#>
+function Get-SKDeploymentVersion {
+
+    [CmdletBinding()]
+    param ()
+
+    # Resolve the centralized package version file.
+    $PackageRoot = Split-Path -Parent $PSScriptRoot
+
+    $VersionPath = Join-Path $PackageRoot 'VERSION'
+
+    # Verify that the version file exists.
+    if (-not (Test-Path -LiteralPath $VersionPath -PathType Leaf)) {
+
+        throw "Package version file missing: $VersionPath"
+    }
+
+    # Read the current package version.
+    $Version = [System.IO.File]::ReadAllText(
+        $VersionPath
+    ).Trim()
+
+    # Validate the supported semantic version format.
+    $VersionPattern = '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+
+    if ($Version -cnotmatch $VersionPattern) {
+
+        throw "Invalid package version: $Version"
+    }
+
+    return $Version
+}
+
 # Export public module functions.
 Export-ModuleMember -Function @(
     'Initialize-SKDeployment'
@@ -3780,4 +3832,5 @@ Export-ModuleMember -Function @(
     'Update-SKDeploymentState'
     'Get-SKDeploymentChanges'
     'Invoke-SKDeploymentReconciliation'
+    'Get-SKDeploymentVersion'
 )

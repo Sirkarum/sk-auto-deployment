@@ -27,6 +27,12 @@ Import-Module `
     -ErrorAction Stop
 
 # Initialize deployment configuration.
+# Retrieve the installed deployment package version.
+$PackageVersion = Get-SKDeploymentVersion
+
+Write-Host "SK Auto Deployment"
+Write-Host "Version: $PackageVersion"
+Write-Host ""
 $Deployment = Initialize-SKDeployment
 
 # Generate a workspace-specific mutex identifier.
@@ -76,6 +82,10 @@ try {
 
     Write-SKDeploymentLog `
         -Message "Exclusive watcher lock acquired."
+    
+    # Record the running package version in the deployment log.
+    Write-SKDeploymentLog `
+        -Message "SK Auto Deployment version: $PackageVersion"
 
 # Load persistent synchronization state when deployment is enabled.
 $State = $null

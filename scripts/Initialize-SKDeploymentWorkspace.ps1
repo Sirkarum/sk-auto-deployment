@@ -90,6 +90,24 @@ foreach ($File in $RequiredFiles) {
     Write-Host "${File}: AVAILABLE" -ForegroundColor Green
 }
 
+# Verify the centralized package version file.
+$VersionPath = Join-Path $WorkspaceRoot 'VERSION'
+
+if (-not (Test-Path -LiteralPath $VersionPath -PathType Leaf)) {
+
+    throw "Required package file missing: $VersionPath"
+}
+
+# Load the deployment module and validate the package version.
+Import-Module `
+    -Name (Join-Path $PSScriptRoot 'SK-Deployment.psm1') `
+    -Force `
+    -ErrorAction Stop
+
+$PackageVersion = Get-SKDeploymentVersion
+
+Write-Host "VERSION: AVAILABLE" -ForegroundColor Green
+Write-Host "Package version: $PackageVersion"
 Write-Host "`n=== Initialize deployment configuration ==="
 
 # Create a project configuration without overwriting an existing one.
@@ -212,11 +230,6 @@ foreach ($Directory in ($ResolvedDirectories | Select-Object -Unique)) {
 }
 
 Write-Host "`n=== Validate deployment configuration ==="
-
-Import-Module `
-    -Name (Join-Path $PSScriptRoot 'SK-Deployment.psm1') `
-    -Force `
-    -ErrorAction Stop
 
 $Deployment = Initialize-SKDeployment -ConfigPath $ConfigPath
 
