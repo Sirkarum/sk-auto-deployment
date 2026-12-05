@@ -91,7 +91,7 @@ foreach ($File in $RequiredFiles) {
 }
 
 # Verify the centralized package version file.
-$VersionPath = Join-Path $WorkspaceRoot 'VERSION'
+$VersionPath = Join-Path $PSScriptRoot 'SK-Deployment.version'
 
 if (-not (Test-Path -LiteralPath $VersionPath -PathType Leaf)) {
 
@@ -106,7 +106,7 @@ Import-Module `
 
 $PackageVersion = Get-SKDeploymentVersion
 
-Write-Host "VERSION: AVAILABLE" -ForegroundColor Green
+Write-Host "SK-Deployment.version: AVAILABLE" -ForegroundColor Green
 Write-Host "Package version: $PackageVersion"
 Write-Host "`n=== Initialize deployment configuration ==="
 

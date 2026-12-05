@@ -27,7 +27,9 @@ Prioritize:
 
 ## 3. Version management
 
-The root `VERSION` file is the authoritative package version.
+The `scripts/SK-Deployment.version` file is the authoritative package version.
+
+SK Auto Deployment must maintain its version independently of the consuming project. Never create, modify or remove a consuming project's own `VERSION` file as part of package version management.
 
 Use stable Semantic Versioning:
 
@@ -109,9 +111,9 @@ Do not increment the version for every individual implementation step or Git com
 
 Do not increment the initial 1.0.0 version before its first public release.
 
-Do not manually modify VERSION when the version management utility can perform the operation.
+Do not manually modify `scripts/SK-Deployment.version` when the version management utility can perform the operation.
 
-The package version and synchronization state schema version are independent.
+The package version, consuming project version and synchronization state schema version are independent.
 
 ## 4. Git workflow
 
@@ -190,7 +192,7 @@ Maintain the following files:
 
 - README.md
 - CHANGELOG.md
-- VERSION
+- scripts/SK-Deployment.version
 - LICENSE
 - AGENTS.md
 - docs/CONFIGURATION.md

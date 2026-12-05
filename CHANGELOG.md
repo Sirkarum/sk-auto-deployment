@@ -64,7 +64,8 @@ Initial public release of SK Auto Deployment.
 
 #### Version management
 
-- Centralized package version tracking through the VERSION file.
+- Centralized package version tracking through `scripts/SK-Deployment.version`,
+  independent of the consuming project's version.
 - Public Get-SKDeploymentVersion module function.
 - Package version identification during workspace initialization.
 - Package version identification during watcher startup.
@@ -74,7 +75,7 @@ Initial public release of SK Auto Deployment.
 - Invalid version and downgrade protection.
 - Atomic version file replacement.
 - Support for WhatIf previews and confirmation.
-- Independent package and synchronization state schema versions.
+- Independent package, consuming project and synchronization state schema versions.
 - Persistent development instructions through AGENTS.md.
 
 #### Testing

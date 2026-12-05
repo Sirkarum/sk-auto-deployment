@@ -3758,8 +3758,8 @@ function Invoke-SKDeploymentReconciliation {
     Retrieves the current SK Auto Deployment package version.
 
 .DESCRIPTION
-    Reads the centralized VERSION file located in the
-    package root directory.
+    Reads the centralized SK-Deployment.version file located
+    alongside the deployment module.
 
     Validates the version against the supported
     MAJOR.MINOR.PATCH version format.
@@ -3778,10 +3778,8 @@ function Get-SKDeploymentVersion {
     [CmdletBinding()]
     param ()
 
-    # Resolve the centralized package version file.
-    $PackageRoot = Split-Path -Parent $PSScriptRoot
-
-    $VersionPath = Join-Path $PackageRoot 'VERSION'
+    # Resolve the deployment-specific version file.
+    $VersionPath = Join-Path $PSScriptRoot 'SK-Deployment.version'
 
     # Verify that the version file exists.
     if (-not (Test-Path -LiteralPath $VersionPath -PathType Leaf)) {

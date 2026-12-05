@@ -5,7 +5,7 @@
     Manages the SK Auto Deployment package version.
 
 .DESCRIPTION
-    Reads and updates the centralized VERSION file.
+    Reads and updates the centralized SK-Deployment.version file.
 
     Supports stable semantic version numbers using the
     MAJOR.MINOR.PATCH format.
@@ -78,7 +78,7 @@ $ScriptsDirectory = Split-Path -Parent $PSScriptRoot
 
 $PackageRoot = Split-Path -Parent $ScriptsDirectory
 
-$VersionPath = Join-Path $PackageRoot 'VERSION'
+$VersionPath = Join-Path $ScriptsDirectory 'SK-Deployment.version'
 
 $ModulePath = Join-Path $ScriptsDirectory 'SK-Deployment.psm1'
 
@@ -181,12 +181,12 @@ if (
     [System.IO.FileAttributes]::ReparsePoint
 ) {
 
-    throw "The VERSION file must not be a reparse point."
+    throw "The SK-Deployment.version file must not be a reparse point."
 }
 
 # Prepare an isolated temporary version file.
 $TemporaryPath = Join-Path `
-    $PackageRoot `
+    $ScriptsDirectory `
     ".version-$([guid]::NewGuid().ToString('N')).tmp"
 
 $TemporaryCreated = $false

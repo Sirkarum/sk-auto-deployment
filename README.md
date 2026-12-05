@@ -100,11 +100,11 @@ Copy the following files from the package into your existing project's root, pre
 
 ```text
 YourProject/
-|-- VERSION
 |-- .vscode/
 |   `-- tasks.json
 |-- scripts/
 |   |-- SK-Deployment.psm1
+|   |-- SK-Deployment.version
 |   |-- Watch-SKDeployment.ps1
 |   |-- Initialize-SKDeploymentWorkspace.ps1
 |   |-- Initialize-SKDeploymentBaseline.ps1
@@ -114,7 +114,7 @@ YourProject/
 
 If your project already has `.vscode/tasks.json`, merge the SK Auto Deployment task into its existing `tasks` array instead of replacing the file. Do not overwrite unrelated scripts or application files. Keep the package's license notice with redistributed copies.
 
-The root `VERSION` file is required for runtime version identification. Keep it together with the matching production scripts. If your project already uses a root `VERSION` file for its own version, resolve that conflict before installing; do not overwrite it.
+The `scripts/SK-Deployment.version` file is required for runtime version identification. Keep it together with the matching production scripts. SK Auto Deployment maintains its own version independently of the consuming project. An existing project-level `VERSION` file is not required, accessed or modified by the deployment utility as part of package version management.
 
 The `scripts/dev` directory is intended for package maintainers and is not required for normal deployment. The `scripts/tests` directory is optional for normal deployment. It contains the reusable local regression tests. No archived historical test scripts are required.
 
@@ -440,7 +440,7 @@ For additional information, inspect the daily deployment logs in `tmp/sync-logs/
 
 ## Version management
 
-The root `VERSION` file is the authoritative package version. The initial public release is planned as `1.0.0`. The package supports stable `MAJOR.MINOR.PATCH` versions, independently of the synchronization state schema version.
+The `scripts/SK-Deployment.version` file is the authoritative package version. The initial public release is planned as `1.0.0`. The package supports stable `MAJOR.MINOR.PATCH` versions, independently of the consuming project's version and the synchronization state schema version.
 
 To identify the installed version without connecting to a remote host:
 
@@ -484,7 +484,7 @@ The package includes eight local regression scripts for synchronization state an
 | `Test-SKDeploymentVersion.ps1` | 8 |
 | **Total** | **99** |
 
-Run these tests in a separate initialized test workspace with the default example configuration, not in an active production deployment workspace. The tests require no remote connection. They exercise temporary state files, path checks, Windows junctions, JSON validation, state replacement and isolated version updates. The version test also requires the development utility and root `VERSION` file. Some fixtures assume the default paths and exclusions.
+Run these tests in a separate initialized test workspace with the default example configuration, not in an active production deployment workspace. The tests require no remote connection. They exercise temporary state files, path checks, Windows junctions, JSON validation, state replacement and isolated version updates. The version test also requires the development utility and `scripts/SK-Deployment.version` file. Some fixtures assume the default paths and exclusions.
 
 After running the local workspace initializer in the test workspace:
 
@@ -504,9 +504,9 @@ The 99 local checks do not represent complete deployment engine coverage. End-to
 
 ## Updating and removing the utility
 
-To update an installed copy, stop the watcher, back up the local configuration and state, review the package changelog, and replace the package's production scripts and matching `VERSION` file with the intended new version. Merge any required configuration or task changes without overwriting unrelated project settings. Validate the new installation before resuming deployment.
+To update an installed copy, stop the watcher, back up the local configuration and state, review the package changelog, and replace the package's production scripts and matching `scripts/SK-Deployment.version` file with the intended new version. Merge any required configuration or task changes without overwriting unrelated project settings. Validate the new installation before resuming deployment.
 
-To remove the utility, stop the watcher and remove its specific VS Code task. Remove the package scripts and example configuration if no longer needed. Preserve or securely archive deployment logs, the active configuration and state file as appropriate. Remove runtime directories only after verifying their contents. Remove the dedicated SSH key or remote authorization only if it is no longer needed by any other workflow.
+To remove the utility, stop the watcher and remove its specific VS Code task. Remove the package scripts, `scripts/SK-Deployment.version` and example configuration if no longer needed. Preserve the consuming project's own version file, if present. Preserve or securely archive deployment logs, the active configuration and state file as appropriate. Remove runtime directories only after verifying their contents. Remove the dedicated SSH key or remote authorization only if it is no longer needed by any other workflow.
 
 Removing SK Auto Deployment does not require deleting the local or remote application. Do not remove application data or remote directories as part of routine uninstallation.
 

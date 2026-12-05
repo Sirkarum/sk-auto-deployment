@@ -9,7 +9,7 @@
     actual version increments, explicit version changes,
     preview protection and atomic version replacement.
 
-    The production VERSION file remains unchanged.
+    The production SK-Deployment.version file remains unchanged.
 
     No remote connections are performed.
 #>
@@ -24,7 +24,7 @@ $ErrorActionPreference = 'Stop'
 $ScriptsDirectory = Split-Path -Parent $PSScriptRoot
 $PackageRoot = Split-Path -Parent $ScriptsDirectory
 
-$ProductionVersionPath = Join-Path $PackageRoot 'VERSION'
+$ProductionVersionPath = Join-Path $ScriptsDirectory 'SK-Deployment.version'
 
 $OriginalHash = (
     Get-FileHash `
@@ -38,7 +38,7 @@ $TestRoot = Join-Path $PackageRoot "tmp/version-test-$TestId"
 
 $TestScripts = Join-Path $TestRoot 'scripts'
 $TestDev = Join-Path $TestScripts 'dev'
-$TestVersionPath = Join-Path $TestRoot 'VERSION'
+$TestVersionPath = Join-Path $TestScripts 'SK-Deployment.version'
 
 $TestUtility = Join-Path `
     $TestDev `
@@ -133,7 +133,7 @@ try {
 
         $TemporaryFiles = @(
             Get-ChildItem `
-                -LiteralPath $TestRoot `
+                -LiteralPath $TestScripts `
                 -Filter '.version-*.tmp' `
                 -Force
         )
