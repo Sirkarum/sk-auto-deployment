@@ -1,0 +1,33 @@
+# Personal VS Code workspace configuration
+*.code-workspace
+.vscode/settings.json
+.vscode/sftp.json
+
+# Temporary files and deployment runtime data
+/tmp/
+*.log
+*.tmp
+*.bak
+*.swp
+*~
+
+# Project-specific deployment configuration
+/scripts/deployment.config.json
+
+# Environment configuration and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.ppk
+id_rsa
+id_ed25519
+id_ecdsa
+
+# Windows system files
+Thumbs.db
+Desktop.ini
+
+# macOS system files
+.DS_Store
