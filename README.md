@@ -32,12 +32,12 @@ The project originated from a real application development environment running o
 - SHA-256 verification of transferred file snapshots.
 - Atomic replacement of individual remote files using a separate staging directory.
 - Automatic creation of remote application subdirectories.
-- Persistent synchronization state and periodic reconciliation.
+- Persistent synchronization state, durable per-path recovery markers and periodic reconciliation.
 - Bounded SSH and SCP execution timeouts and configurable deployment retries.
 - Recovery of local changes made while the watcher is stopped or the remote host is unavailable.
 - Configurable file and directory exclusions.
 - No automatic propagation of local deletions.
-- Workspace-specific watcher mutex to reject duplicate watcher instances within the same Windows session.
+- Workspace-wide transaction locking for supported operations on the same Windows computer, including across sessions where mutex access is permitted.
 - VS Code task integration and local deployment logs.
 - Centralized package version identification and development-side version management.
 
@@ -80,7 +80,7 @@ The remote system must provide an SSH server with SCP support (including the SFT
 
 The SSH account must own and have access to the application and staging directories. Both directories must reside on the same filesystem. Remote directory paths must be absolute, canonical and free of symbolic-link components where checked by the deployment engine.
 
-The implementation has been exercised against Android/Termux. Conventional Linux servers are potential deployment targets if they meet these requirements, but compatibility with every distribution, hosting provider or container environment has not been established.
+The implementation has been exercised against Android 10/Termux and a conventional Debian-based Linux container on WSL2 with OpenSSH. Compatibility with every distribution, hosting provider or container environment has not been established.
 
 ## Installation
 
@@ -258,13 +258,14 @@ At minimum, review these settings:
 | `paths.remoteApplication` | Absolute remote application destination. |
 | `paths.remoteStaging` | Absolute remote staging directory. |
 | `exclusions.directories` | Application directories not eligible for deployment. |
-| `exclusions.files` | File names and wildcard patterns not eligible for deployment. |
+| `exclusions.files` | Case-insensitive wildcard patterns applied to every path component; matching ancestors exclude their entire subtree. |
 
 The default local runtime paths are:
 
 - `tmp/sync-logs/`: deployment logs.
 - `tmp/sync-state/staging/`: temporary local file snapshots.
 - `tmp/sync-state/deployment-state.json`: persistent verified deployment state.
+- `tmp/sync-state/deployment-state.json.recovery-<hash>.json`: per-path recovery markers beside the configured state file.
 
 The state file must remain inside `tmp/sync-state/` and outside the staging directory. Keep runtime paths separate from the monitored application directory.
 
@@ -284,7 +285,7 @@ The baseline script compares eligible local entries against the remote filesyste
 
 Review the baseline results. The first automatic reconciliation will deploy outstanding eligible local entries, including files that differ from their remote counterparts. Do not start the watcher if the comparison identifies unexpected differences.
 
-The baseline script refuses to overwrite an existing synchronization state. Do not routinely delete or recreate the state file. If you deliberately change project identity or deployment target, stop the watcher, preserve the old state and remote backup, review the new configuration, and establish a new baseline using a fresh state file path.
+The baseline script refuses to overwrite an existing synchronization state. Do not routinely delete or recreate the state file. If you deliberately change project identity or deployment target, stop the watcher, preserve the old state, recovery markers and remote backup, review the new configuration, and establish a new baseline using a fresh state file path.
 
 ## Starting and stopping deployment
 
@@ -314,7 +315,7 @@ Press `Ctrl+C` to stop monitoring. To monitor filesystem events without automati
 .\scripts\Watch-SKDeployment.ps1
 ```
 
-Do not run separate deployment operations against the same state file while the watcher is active. The watcher mutex protects watcher instances, not all manual module invocations.
+Stop the watcher before manual deployment or baseline initialization. Supported operations share a workspace-wide Windows mutex; contention fails immediately. One authoritative workspace must own each remote target. Low-level helpers are not a substitute for a managed transaction.
 
 ## Automatic startup in VS Code
 
@@ -380,7 +381,7 @@ A typical successful file deployment produces messages similar to:
 | Remote directory permissions | 700 |
 | Local deletion propagation | Disabled |
 
-Startup reconciliation compares local contents to the last recorded synchronization state. It deploys differences, not an unconditional full application upload. Periodic reconciliation repeats this comparison after the configured interval when the watcher can process it.
+Startup reconciliation compares local contents to the last recorded synchronization state. It deploys differences, not an unconditional full application upload. Periodic reconciliation repeats this comparison independently of pending event queue emptiness. Active transfers and retries remain sequential and can delay a pass. Failed automatic deployments and event buffer overflow request reconciliation.
 
 Renames deploy the new name but preserve the previous remote name. Remote-only files are not automatically removed. Manage intentional remote deletions separately after confirming they are safe.
 
@@ -392,14 +393,18 @@ The deployment process is approximately:
 
 ```text
 Local file
+    -> Persistent recovery marker (managed deployment)
     -> Stable local snapshot
     -> SCP to remote staging directory
     -> SHA-256 and metadata verification
     -> Atomic replacement of destination file
     -> Persistent synchronization state update
+    -> Recovery marker clearance (after verified persistence)
 ```
 
 These mechanisms reduce the risk of partial-file deployment, but they are not a complete security boundary or independent security audit. Use a trusted workstation, trusted scripts, a least-privilege remote account and appropriately restricted network access.
+
+Remote application root, destination parents and staging are checked for required ownership and modes. Staged snapshots with multiple hard links are rejected before permission modification. Exclusions are conservative: matching any ancestor component protects its descendants, and directory-name rules may also match regular files.
 
 The default exclusions cover Git metadata, selected runtime directories, environment files, SQLite and database file patterns, logs and common temporary files. They are not a comprehensive secret detection mechanism. Review and extend them for your application. Never assume that an arbitrary credential file is automatically excluded.
 
@@ -407,7 +412,9 @@ Keep backups. The utility is not a backup system, a transactional release manage
 
 ## Recovery and troubleshooting
 
-If a network connection fails, individual deployments are retried. Once their attempts are exhausted, the affected local entries remain eligible for reconciliation. The watcher can recover automatically when connectivity returns without being restarted.
+If a network connection fails, individual deployments are retried. Managed deployments retain a recovery marker until state persistence succeeds. Reconciliation selects eligible marked paths even when their local checksum matches previously recorded state (`RECOVERY_PENDING`). Recovery markers survive process restart; missing local sources remain pending without remote deletion. Do not delete markers to silence errors. The watcher can recover automatically when connectivity returns without being restarted, provided monitoring remains operational.
+
+A filesystem event buffer overflow requests reconciliation; other fatal monitoring errors stop the watcher explicitly. Restart after investigating the error. Incomplete inventories allow independent eligible files to deploy, but defer deletion classification and report unsuccessful partial reconciliation.
 
 If the watcher is stopped, continue working locally. The next startup reconciliation detects outstanding changes. During heavy activity or repeated network failures, reconciliation can take longer than the configured interval because deployment operations are sequential.
 
@@ -434,7 +441,21 @@ $State = Get-SKDeploymentState
 Get-SKDeploymentChanges -State $State | Format-List
 ```
 
-The comparison identifies local changes against the recorded state. It does not independently verify all current remote files. Avoid editing the state JSON manually.
+The comparison identifies local changes and pending recovery against the recorded state. It does not independently verify all current remote files. Reconciliation reports `Scope = RECONCILIATION_PASS` and `RemoteAuditPerformed = False`; skipped candidates, inventory errors or deployment failures prevent a successful pass. Avoid editing the state JSON or recovery markers manually.
+
+### Managed manual deployment
+
+With the watcher stopped, from an initialized module context:
+
+```powershell
+Invoke-SKDeploymentTransaction -Operation {
+    $State = Get-SKDeploymentState
+    $Result = Invoke-SKDeploymentWithRetry -RelativePath 'public/index.php' -TrackRecovery
+    Update-SKDeploymentState -State $State -DeploymentResult $Result
+}
+```
+
+Use synchronous operations inside the transaction; do not launch background jobs in it. Reload state inside the lock. Separate low-level calls are not a transaction and untracked deployment does not provide durable recovery. Stale state updates are rejected.
 
 For additional information, inspect the daily deployment logs in `tmp/sync-logs/` (or the configured log directory). During a complete outage, a partially transferred remote staging file may remain if cleanup cannot reach the server. Inspect staging only with the watcher stopped and remove only artifacts you have positively identified as abandoned.
 
@@ -470,7 +491,7 @@ Use one increment per release, based on the highest applicable classification. M
 
 ## Regression testing
 
-The package includes eight local regression scripts for synchronization state and version management. Across development, 99 checks passed on Windows with PowerShell 7.7.0:
+The package includes eight local regression scripts for synchronization state and version management. Against the final runtime, 99 checks passed on Windows with PowerShell 7.7.0:
 
 | Script | Checks |
 | --- | ---: |
@@ -500,11 +521,11 @@ Get-ChildItem .\scripts\tests\Test-*.ps1 -File |
 
 Review each script's reported Passed, Failed and Total counts. Not every historical test script necessarily signals failure through a terminating exception, so successful command completion alone is not proof that every check passed.
 
-The 99 local checks do not represent complete deployment engine coverage. End-to-end file deployment, retry exhaustion, network recovery, automatic reconciliation, VS Code integration and duplicate watcher rejection were separately exercised in the original Termux development environment. Remote integration tests are not included in this initial public regression suite.
+The 99 local checks do not represent complete deployment engine coverage. End-to-end file deployment, retry exhaustion, network recovery, automatic reconciliation, VS Code integration and duplicate watcher rejection were separately exercised in the original Termux development environment. Targeted isolated integration validation also covered recovery, concurrency, security and native Linux hard-link rejection. See [Testing](docs/TESTING.md), [Reliability audit](docs/RELIABILITY-AUDIT.md) and [Roadmap](docs/ROADMAP.md). The reusable integration harness is separate from the original eight local regression scripts; private run-specific evidence is not shipped.
 
 ## Updating and removing the utility
 
-To update an installed copy, stop the watcher, back up the local configuration and state, review the package changelog, and replace the package's production scripts and matching `scripts/SK-Deployment.version` file with the intended new version. Merge any required configuration or task changes without overwriting unrelated project settings. Validate the new installation before resuming deployment.
+To update an installed copy, stop the watcher, back up the local configuration, state and all recovery markers, review the package changelog, and replace the package's production scripts and matching `scripts/SK-Deployment.version` file with the intended new version. Merge any required configuration or task changes without overwriting unrelated project settings. Validate the new installation before resuming deployment.
 
 To remove the utility, stop the watcher and remove its specific VS Code task. Remove the package scripts, `scripts/SK-Deployment.version` and example configuration if no longer needed. Preserve the consuming project's own version file, if present. Preserve or securely archive deployment logs, the active configuration and state file as appropriate. Remove runtime directories only after verifying their contents. Remove the dedicated SSH key or remote authorization only if it is no longer needed by any other workflow.
 
@@ -513,13 +534,13 @@ Removing SK Auto Deployment does not require deleting the local or remote applic
 ## Limitations
 
 - Windows is the supported development platform for this implementation; other client operating systems have not been validated.
-- The remote target must provide compatible Unix-style filesystem commands and permissions. Compatibility outside the tested Termux environment must be verified.
+- The remote target must provide compatible Unix-style filesystem commands and permissions. Compatibility outside the tested Termux and Debian-based Linux container environments must be verified.
 - Reconciliation detects local changes relative to recorded deployment state. It does not continuously detect independent remote modifications or remote deletions.
 - Atomic replacement applies to one file at a time, not an entire application release.
-- A network outage or a busy event queue can delay reconciliation and normal event processing.
+- A network outage, long transfer, retry sequence or lengthy inventory can delay reconciliation and normal event processing. The interval is not a hard deadline.
 - Local deletions are deliberately not propagated. File-to-directory or directory-to-file conflicts may require manual resolution.
 - Fixed owner-only remote permissions may be incompatible with deployments using a separate web server account unless the environment is designed accordingly.
-- Duplicate watcher protection is limited to the same workspace identity and Windows session. It does not coordinate other computers or independent module calls.
+- Transaction locking is scoped to one normalized workspace path on one Windows computer. Independent workspaces, other computers and unsupported low-level operations are not coordinated. Cross-session mutex access depends on Windows permissions; different-session execution was not independently tested.
 - No third-party security audit has been completed.
 
 ## AI-assisted development

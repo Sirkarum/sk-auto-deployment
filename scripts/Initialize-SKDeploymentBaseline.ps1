@@ -28,182 +28,185 @@ Import-Module `
 
 $Deployment = Initialize-SKDeployment
 
-$StatePath = Resolve-SKDeploymentStatePath
+# Hold the workspace lock throughout remote verification and state creation.
+Invoke-SKDeploymentTransaction -Operation {
+    $StatePath = Resolve-SKDeploymentStatePath
 
-# Prevent accidental replacement of an existing baseline.
-if (Test-Path -LiteralPath $StatePath) {
-    throw "Synchronization state already exists: $StatePath"
-}
+    # Prevent accidental replacement of an existing baseline.
+    if (Test-Path -LiteralPath $StatePath) {
+        throw "Synchronization state already exists: $StatePath"
+    }
 
-$Timer = [System.Diagnostics.Stopwatch]::StartNew()
+    $Timer = [System.Diagnostics.Stopwatch]::StartNew()
 
-$State = New-SKDeploymentState
+    $State = New-SKDeploymentState
 
-$Verified = 0
-$Missing = 0
-$Different = 0
-$Failed = 0
+    $Verified = 0
+    $Missing = 0
+    $Different = 0
+    $Failed = 0
 
-Write-Host "=== Generate local application inventory ==="
+    Write-Host "=== Generate local application inventory ==="
 
-$Inventory = Get-SKDeploymentInventory
+    $Inventory = Get-SKDeploymentInventory
 
-if (-not $Inventory.Success) {
+    if (-not $Inventory.Success) {
 
-    $Inventory.Errors | Format-Table
+        $Inventory.Errors | Format-Table
 
-    throw "Application inventory contains errors."
-}
+        throw "Application inventory contains errors."
+    }
 
-$Total = $Inventory.Entries.Count
+    $Total = $Inventory.Entries.Count
 
-Write-Host "Files:       $($Inventory.FileCount)"
-Write-Host "Directories: $($Inventory.DirectoryCount)"
-Write-Host "Excluded:    $($Inventory.ExcludedCount)"
-Write-Host "Total:       $Total"
+    Write-Host "Files:       $($Inventory.FileCount)"
+    Write-Host "Directories: $($Inventory.DirectoryCount)"
+    Write-Host "Excluded:    $($Inventory.ExcludedCount)"
+    Write-Host "Total:       $Total"
 
-Write-Host "`n=== Verify remote application contents ==="
+    Write-Host "`n=== Verify remote application contents ==="
 
-$Index = 0
+    $Index = 0
 
-foreach ($Entry in $Inventory.Entries) {
+    foreach ($Entry in $Inventory.Entries) {
 
-    $Index++
+        $Index++
 
-    $RelativePath = $Entry.RelativePath
+        $RelativePath = $Entry.RelativePath
 
-    Write-Host "[$Index/$Total] $RelativePath" -NoNewline
+        Write-Host "[$Index/$Total] $RelativePath" -NoNewline
 
-    try {
+        try {
 
-        # Validate the remote filesystem object.
-        $Remote = Test-SKDeploymentRemoteFilesystem `
-            -RelativePath $RelativePath
+            # Validate the remote filesystem object.
+            $Remote = Test-SKDeploymentRemoteFilesystem `
+                -RelativePath $RelativePath
 
-        if (-not $Remote.Exists) {
+            if (-not $Remote.Exists) {
 
-            Write-Host " | MISSING" -ForegroundColor Yellow
+                Write-Host " | MISSING" -ForegroundColor Yellow
 
-            $Missing++
+                $Missing++
 
-            continue
-        }
+                continue
+            }
 
-        # Verify matching filesystem object types.
-        if ($Remote.ObjectType -cne $Entry.ObjectType) {
+            # Verify matching filesystem object types.
+            if ($Remote.ObjectType -cne $Entry.ObjectType) {
 
-            Write-Host " | TYPE MISMATCH" -ForegroundColor Yellow
+                Write-Host " | TYPE MISMATCH" -ForegroundColor Yellow
 
-            $Different++
+                $Different++
 
-            continue
-        }
+                continue
+            }
 
-        # Record verified directories.
-        if ($Entry.ObjectType -ceq 'DIRECTORY') {
+            # Record verified directories.
+            if ($Entry.ObjectType -ceq 'DIRECTORY') {
 
+                $State.Entries[$RelativePath] = @{
+                    ObjectType = 'DIRECTORY'
+                }
+
+                Write-Host " | VERIFIED" -ForegroundColor Green
+
+                $Verified++
+
+                continue
+            }
+
+            # Calculate the remote file checksum.
+            $RemotePath = ConvertTo-SKShellArgument `
+                -Value $Remote.RemotePath
+
+            $Result = Invoke-SKDeploymentSSH `
+                -Command "sha256sum -- $RemotePath"
+
+            if (-not $Result.Success) {
+                throw "Remote checksum calculation failed."
+            }
+
+            $RemoteHash = (
+                $Result.Output[0] -split '\s+'
+            )[0]
+
+            if ($RemoteHash -cnotmatch '^[a-f0-9]{64}\z') {
+                throw "Invalid remote SHA-256 checksum."
+            }
+
+            # Compare local and remote file contents.
+            if ($RemoteHash -cne $Entry.SHA256) {
+
+                Write-Host " | CONTENT MISMATCH" `
+                    -ForegroundColor Yellow
+
+                $Different++
+
+                continue
+            }
+
+            # Record verified file metadata.
             $State.Entries[$RelativePath] = @{
-                ObjectType = 'DIRECTORY'
+                ObjectType = 'FILE'
+                Size       = $Entry.Size
+                SHA256     = $Entry.SHA256
             }
 
             Write-Host " | VERIFIED" -ForegroundColor Green
 
             $Verified++
-
-            continue
         }
+        catch {
 
-        # Calculate the remote file checksum.
-        $RemotePath = ConvertTo-SKShellArgument `
-            -Value $Remote.RemotePath
+            Write-Host " | FAILED" -ForegroundColor Red
 
-        $Result = Invoke-SKDeploymentSSH `
-            -Command "sha256sum -- $RemotePath"
+            Write-Host "    $($_.Exception.Message)"
 
-        if (-not $Result.Success) {
-            throw "Remote checksum calculation failed."
+            $Failed++
         }
-
-        $RemoteHash = (
-            $Result.Output[0] -split '\s+'
-        )[0]
-
-        if ($RemoteHash -cnotmatch '^[a-f0-9]{64}\z') {
-            throw "Invalid remote SHA-256 checksum."
-        }
-
-        # Compare local and remote file contents.
-        if ($RemoteHash -cne $Entry.SHA256) {
-
-            Write-Host " | CONTENT MISMATCH" `
-                -ForegroundColor Yellow
-
-            $Different++
-
-            continue
-        }
-
-        # Record verified file metadata.
-        $State.Entries[$RelativePath] = @{
-            ObjectType = 'FILE'
-            Size       = $Entry.Size
-            SHA256     = $Entry.SHA256
-        }
-
-        Write-Host " | VERIFIED" -ForegroundColor Green
-
-        $Verified++
     }
-    catch {
 
-        Write-Host " | FAILED" -ForegroundColor Red
+    Write-Host "`n=== Baseline verification summary ==="
 
-        Write-Host "    $($_.Exception.Message)"
+    Write-Host "Verified:  $Verified"
+    Write-Host "Missing:   $Missing"
+    Write-Host "Different: $Different"
+    Write-Host "Failed:    $Failed"
+    Write-Host "Total:     $Total"
 
-        $Failed++
+    # Do not establish a baseline after verification errors.
+    if ($Failed -gt 0) {
+        throw "Baseline verification failed. State was not saved."
     }
+
+    # Save only successfully verified synchronization entries.
+    $State.UpdatedUtc = [DateTime]::UtcNow.ToString('o')
+
+    # Recheck that production state does not already exist.
+    if (Test-Path -LiteralPath $StatePath) {
+        throw "Synchronization state unexpectedly exists."
+    }
+
+    Write-Host "`n=== Save production synchronization state ==="
+
+    $Result = Save-SKDeploymentState -State $State
+
+    $Result | Format-List
+
+    # Independently reload the saved synchronization state.
+    $SavedState = Get-SKDeploymentState
+
+    if ($SavedState.Entries.Count -ne $Verified) {
+        throw "Saved synchronization entry count mismatch."
+    }
+
+    $Timer.Stop()
+
+    Write-Host "`n=== Baseline initialization result ==="
+
+    Write-Host "State entries: $($SavedState.Entries.Count)"
+    Write-Host "Duration:      $($Timer.ElapsedMilliseconds) ms"
+
+    Write-Host "Baseline initialization: PASSED" `
+        -ForegroundColor Green
 }
-
-Write-Host "`n=== Baseline verification summary ==="
-
-Write-Host "Verified:  $Verified"
-Write-Host "Missing:   $Missing"
-Write-Host "Different: $Different"
-Write-Host "Failed:    $Failed"
-Write-Host "Total:     $Total"
-
-# Do not establish a baseline after verification errors.
-if ($Failed -gt 0) {
-    throw "Baseline verification failed. State was not saved."
-}
-
-# Save only successfully verified synchronization entries.
-$State.UpdatedUtc = [DateTime]::UtcNow.ToString('o')
-
-# Recheck that production state does not already exist.
-if (Test-Path -LiteralPath $StatePath) {
-    throw "Synchronization state unexpectedly exists."
-}
-
-Write-Host "`n=== Save production synchronization state ==="
-
-$Result = Save-SKDeploymentState -State $State
-
-$Result | Format-List
-
-# Independently reload the saved synchronization state.
-$SavedState = Get-SKDeploymentState
-
-if ($SavedState.Entries.Count -ne $Verified) {
-    throw "Saved synchronization entry count mismatch."
-}
-
-$Timer.Stop()
-
-Write-Host "`n=== Baseline initialization result ==="
-
-Write-Host "State entries: $($SavedState.Entries.Count)"
-Write-Host "Duration:      $($Timer.ElapsedMilliseconds) ms"
-
-Write-Host "Baseline initialization: PASSED" `
-    -ForegroundColor Green

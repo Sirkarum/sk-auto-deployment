@@ -34,3 +34,5 @@ Desktop.ini
 
 # macOS system files
 .DS_Store
+# Private integration testing configuration
+/scripts/tests/integration/integration.config.json

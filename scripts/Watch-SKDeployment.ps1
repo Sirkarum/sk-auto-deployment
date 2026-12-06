@@ -8,7 +8,8 @@
     Detects, validates and consolidates filesystem
     events using a configurable debounce interval.
 
-    Automatic remote deployment remains disabled.
+    Automatic remote deployment is disabled by default.
+    Use -EnableDeployment to enable deployment and reconciliation.
 #>
 
 [CmdletBinding()]
@@ -52,7 +53,7 @@ $WorkspaceHash = [System.Convert]::ToHexString(
     )
 )
 
-$MutexName = "Local\SKDeployment-$WorkspaceHash"
+$MutexName = "Global\SKDeployment-$WorkspaceHash"
 
 # Prevent multiple watcher instances in this workspace.
 $WatcherMutex = [System.Threading.Mutex]::new(
@@ -77,7 +78,7 @@ try {
     }
 
     if (-not $MutexAcquired) {
-        throw "Another deployment watcher is already running for this workspace."
+        throw "Another deployment operation owns the workspace lock."
     }
 
     Write-SKDeploymentLog `
@@ -216,11 +217,25 @@ try {
                 # Detect filesystem monitoring failures.
                 if ($Event.SourceIdentifier -eq "$EventPrefix.Error") {
 
+                    $MonitoringError = $EventArguments.GetException()
+
                     Write-SKDeploymentLog `
-                        -Message "Filesystem watcher error: $($EventArguments.GetException().Message)" `
+                        -Message "Filesystem watcher error: $($MonitoringError.Message)" `
                         -Level ERROR
 
-                    continue
+                    if ($MonitoringError -is [System.IO.InternalBufferOverflowException]) {
+
+                        # Notifications may have been lost. Reconcile even with pending events.
+                        $ReconciliationRequired = $true
+                        Write-SKDeploymentLog `
+                            -Message "Filesystem event overflow; reconciliation requested." `
+                            -Level WARNING
+                        continue
+                    }
+
+                    # A non-overflow monitoring failure may disable future notifications.
+                    # Stop explicitly rather than appear to monitor a broken filesystem watcher.
+                    throw "Filesystem monitoring failed; restart the watcher after correcting the cause: $($MonitoringError.Message)"
                 }
 
                 # Resolve the relative application path.
@@ -307,6 +322,12 @@ try {
             }
             catch {
 
+                # Do not swallow a fatal monitoring error in the normal event handler.
+                if ($Event.SourceIdentifier -eq "$EventPrefix.Error") {
+                    throw
+                }
+
+                $ReconciliationRequired = $true
                 Write-SKDeploymentLog `
                     -Message "Filesystem event processing failed: $($_.Exception.Message)" `
                     -Level ERROR
@@ -316,6 +337,55 @@ try {
                 Remove-Event `
                     -EventIdentifier $Event.EventIdentifier `
                     -ErrorAction SilentlyContinue
+            }
+        }
+
+        # Reconcile outstanding synchronization changes.
+        if (
+            $EnableDeployment -and
+            (
+                $ReconciliationRequired -or
+                $ReconciliationTimer.Elapsed.TotalSeconds -ge
+                    $ReconciliationIntervalSeconds
+            )
+        ) {
+
+            try {
+
+                Write-SKDeploymentLog `
+                    -Message "Synchronization reconciliation started."
+
+                # Reload the last successfully persisted state.
+                $State = Get-SKDeploymentState
+
+                $ReconciliationResult = Invoke-SKDeploymentReconciliation `
+                    -State $State
+
+                $LogLevel = 'SUCCESS'
+
+                if (-not $ReconciliationResult.Success) {
+                    $LogLevel = 'WARNING'
+                }
+
+                Write-SKDeploymentLog `
+                    -Message "RECONCILIATION | Candidates: $($ReconciliationResult.CandidateCount) | Deployed: $($ReconciliationResult.DeployedCount) | Skipped: $($ReconciliationResult.SkippedCount) | Failed: $($ReconciliationResult.FailedCount) | Inventory errors: $($ReconciliationResult.InventoryErrorCount) | Duration: $($ReconciliationResult.DurationMilliseconds) ms" `
+                    -Level $LogLevel
+
+            }
+            catch {
+
+                Write-SKDeploymentLog `
+                    -Message "Reconciliation execution failed: $($_.Exception.Message)" `
+                    -Level ERROR
+
+            }
+            finally {
+
+                # Schedule the next periodic reconciliation.
+                $ReconciliationRequired = $false
+
+                $ReconciliationTimer.Restart()
+
             }
         }
 
@@ -337,6 +407,15 @@ try {
         )
 
         foreach ($Path in $ReadyPaths) {
+
+            # Give a due reconciliation a chance between serialized deployments.
+            # A native operation already in progress is not interrupted.
+            if ($EnableDeployment -and (
+                $ReconciliationRequired -or
+                $ReconciliationTimer.Elapsed.TotalSeconds -ge $ReconciliationIntervalSeconds
+            )) {
+                break
+            }
 
             $Pending = $PendingEvents[$Path]
 
@@ -374,9 +453,14 @@ try {
                         Write-SKDeploymentLog `
                             -Message "Automatic deployment queued: $Path"
 
+                        # Reload verified state before each managed operation.
+                        # This also recovers from ambiguous previous saves.
+                        $State = Get-SKDeploymentState
+
                         # Execute the validated deployment mechanism.
                         $DeploymentResult = Invoke-SKDeploymentWithRetry `
-                            -RelativePath $Path
+                            -RelativePath $Path `
+                            -TrackRecovery
 
                         # Report the deployment outcome.
                         if ($DeploymentResult.Status -ceq 'DEPLOYED') {
@@ -407,6 +491,8 @@ try {
                     }
                     catch {
 
+                        # Rediscover failed paths even when no further event arrives.
+                        $ReconciliationRequired = $true
                         Write-SKDeploymentLog `
                             -Message "AUTO-FAILED | $Path | $($_.Exception.Message)" `
                             -Level ERROR
@@ -416,6 +502,7 @@ try {
             }
             catch {
 
+                $ReconciliationRequired = $true
                 Write-SKDeploymentLog `
                     -Message "Pending event validation failed: $($_.Exception.Message)" `
                     -Level ERROR
@@ -423,56 +510,6 @@ try {
             finally {
 
                 $PendingEvents.Remove($Path)
-            }
-        }
-
-        # Reconcile outstanding synchronization changes.
-        if (
-            $EnableDeployment -and
-            $PendingEvents.Count -eq 0 -and
-            (
-                $ReconciliationRequired -or
-                $ReconciliationTimer.Elapsed.TotalSeconds -ge
-                    $ReconciliationIntervalSeconds
-            )
-        ) {
-
-            try {
-
-                Write-SKDeploymentLog `
-                    -Message "Synchronization reconciliation started."
-
-                # Reload the last successfully persisted state.
-                $State = Get-SKDeploymentState
-
-                $ReconciliationResult = Invoke-SKDeploymentReconciliation `
-                    -State $State
-
-                $LogLevel = 'SUCCESS'
-
-                if (-not $ReconciliationResult.Success) {
-                    $LogLevel = 'WARNING'
-                }
-
-                Write-SKDeploymentLog `
-                    -Message "RECONCILIATION | Candidates: $($ReconciliationResult.CandidateCount) | Deployed: $($ReconciliationResult.DeployedCount) | Failed: $($ReconciliationResult.FailedCount) | Duration: $($ReconciliationResult.DurationMilliseconds) ms" `
-                    -Level $LogLevel
-
-            }
-            catch {
-
-                Write-SKDeploymentLog `
-                    -Message "Reconciliation execution failed: $($_.Exception.Message)" `
-                    -Level ERROR
-
-            }
-            finally {
-
-                # Schedule the next periodic reconciliation.
-                $ReconciliationRequired = $false
-
-                $ReconciliationTimer.Restart()
-
             }
         }
 

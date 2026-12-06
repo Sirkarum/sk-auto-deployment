@@ -19,6 +19,8 @@ Prioritize:
 
 - Work on one clearly defined task at a time.
 - Do not introduce unrelated changes.
+- Prioritize release blockers: normal deployment/recovery, integrity, excluded content and existing security guarantees.
+- Combine related corrections and regression checks; reuse verified evidence. Defer non-blocking improvements to docs/ROADMAP.md.
 - Do not expand the approved development scope without approval.
 - Explain proposed architectural changes before implementing them.
 - Validate changes before committing them.
@@ -169,6 +171,8 @@ Preserve the following security controls:
 - Atomic synchronization state replacement.
 - Strict synchronization state validation.
 - Automatic remote deletion propagation disabled.
+- Consistent ancestor exclusions, root/parent permissions and staged hard-link rejection.
+- Persistent recovery markers and shared workspace transaction protection.
 
 Do not weaken security controls to simplify implementation or resolve compatibility issues without explicit approval.
 
@@ -196,6 +200,9 @@ Maintain the following files:
 - LICENSE
 - AGENTS.md
 - docs/CONFIGURATION.md
+- docs/TESTING.md
+- docs/ROADMAP.md
+- docs/RELIABILITY-AUDIT.md
 
 Update documentation when implementation changes affect:
 

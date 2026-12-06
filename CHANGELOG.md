@@ -38,7 +38,11 @@ Initial public release of SK Auto Deployment.
 - Configurable periodic reconciliation.
 - Recovery of changes made while the watcher was stopped.
 - Automatic recovery following network interruptions.
-- Single-instance watcher protection using a named mutex.
+- Shared workspace transaction lock, stale state rejection and explicit manual transaction wrapper.
+- Persistent per-path recovery markers for ambiguous deployments and state-write failures.
+- Reconciliation scheduling independent of pending queue emptiness.
+- Recovery requests after failed events and buffer overflow; fatal watcher errors stop monitoring.
+- Partial inventory isolation, deferred deletion classification and explicit reconciliation-pass reporting.
 
 #### Security
 
@@ -47,7 +51,9 @@ Initial public release of SK Auto Deployment.
 - Local and remote path validation.
 - Local reparse point protection.
 - Remote symbolic link protection.
-- Remote staging directory ownership and permission checks.
+- Remote staging, application root and destination parent ownership and permission checks.
+- Staged hard-link rejection before chmod.
+- Conservative exclusion enforcement across ancestor path components.
 - Strict synchronization state JSON validation.
 - Duplicate and conflicting state property detection.
 - Atomic synchronization state replacement.
@@ -92,7 +98,10 @@ Initial public release of SK Auto Deployment.
 - Persistent state loading.
 - Atomic state replacement.
 - Manual end-to-end deployment validation.
-- Manual network outage and recovery validation.
+- Manual network outage and recovery validation during original development.
+- Final targeted integration validation of concurrent edits, retry exhaustion, controlled ambiguous acknowledgement and state failures, abrupt restart, permissions, exclusions, and lock contention.
+- Conventional Linux atomic replacement and staged hard-link protection.
+- Existing consumer configuration and state compatibility (15 unchanged entries).
 
 #### Documentation
 
@@ -113,23 +122,24 @@ Initial public release of SK Auto Deployment.
 - PowerShell 7.7.0.
 - Native Windows OpenSSH.
 - Visual Studio Code.
-- Android 10 with Termux as the remote environment.
+- Android 10 with Termux as a remote environment.
+- Debian-based Linux container (AMD64) on WSL2 with OpenSSH.
 
 ### Known limitations
 
 - Windows is currently required on the development computer.
 - Remote systems must provide compatible Unix filesystem
   operations and command-line utilities.
-- Remote environments other than Termux have not been
-  formally validated.
+- Other distributions and hosting environments require compatibility validation.
 - Synchronization is one-way.
 - Remote deletions are not automatically propagated.
 - Atomic replacement is performed per file, not per release.
 - Reconciliation does not independently detect remote changes.
 - Remote file permissions are fixed at 600.
 - Remote directory permissions are fixed at 700.
-- Watcher duplicate-instance protection is limited to the
-  same Windows session and workspace.
+- Locking is limited to one authoritative workspace on one Windows computer.
+- Fatal watcher errors require restart; remote checksum auditing, distributed locking and application-wide transactions are not provided.
+- Recovery markers must be preserved with state; exclusion changes may require reviewed baseline migration.
 
 [Unreleased]: https://github.com/Sirkarum/sk-auto-deployment/compare/v1.0.0...HEAD
 [1.0.0]: https://github.com/Sirkarum/sk-auto-deployment/releases/tag/v1.0.0

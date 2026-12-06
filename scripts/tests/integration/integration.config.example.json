@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "remote": {
+    "enabled": false,
+    "host": "my-deployment-test-host",
+    "directoryName": "sk-deployment-tests",
+    "commandTimeoutSeconds": 30,
+    "transferTimeoutSeconds": 120
+  },
+  "execution": {
+    "timeoutSeconds": 1800,
+    "barrierTimeoutSeconds": 30,
+    "retainFailedRuns": true
+  }
+}

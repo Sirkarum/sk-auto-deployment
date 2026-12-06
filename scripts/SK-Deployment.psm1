@@ -303,14 +303,15 @@ function Test-SKDeploymentExcluded {
         }
     }
 
-    # Extract the final path component.
-    $FileName = ($NormalizedPath -split '/')[-1]
+    # Apply filename patterns to every component to preserve excluded subtrees.
+    # This intentionally retains the conservative, type-independent policy.
+    foreach ($Component in ($NormalizedPath -split '/')) {
 
-    # Evaluate excluded filename patterns.
-    foreach ($Pattern in $Exclusions.files) {
+        foreach ($Pattern in $Exclusions.files) {
 
-        if ($FileName -like $Pattern) {
-            return $true
+            if ($Component -like $Pattern) {
+                return $true
+            }
         }
     }
 
@@ -991,109 +992,112 @@ function Send-SKDeploymentSnapshot {
         [PSCustomObject]$Snapshot
     )
 
-    # Verify module initialization.
-    if ($null -eq $script:DeploymentConfig) {
-        throw "Deployment module has not been initialized."
-    }
-
-    # Validate snapshot metadata.
-    if ($Snapshot.SnapshotId -cnotmatch '^[a-f0-9]{32}$') {
-        throw "Invalid snapshot identifier."
-    }
-
-    if ($Snapshot.SHA256 -cnotmatch '^[a-f0-9]{64}$') {
-        throw "Invalid snapshot checksum."
-    }
-
-    # Reconstruct the expected local snapshot path.
-    $ExpectedPath = Join-Path `
-        $script:DeploymentConfig.LocalStaging `
-        "$($Snapshot.SnapshotId).snapshot"
-
-    if ($Snapshot.SnapshotPath -ne $ExpectedPath) {
-        throw "Unexpected snapshot path."
-    }
-
-    # Validate the remote staging root.
-    $RemoteStaging = $script:DeploymentConfig.RemoteStaging
-
-    if ($RemoteStaging -cnotmatch '^(/[a-zA-Z0-9._-]+)+$' -or
-        $RemoteStaging -match '(^|/)\.\.?(/|$)') {
-        throw "Invalid remote staging path."
-    }
-
-    # Construct a safe remote staging filename.
-    $RemoteFile = "$RemoteStaging/$($Snapshot.SnapshotId).snapshot"
-
-    $EscapedRoot = ConvertTo-SKShellArgument -Value $RemoteStaging
-    $EscapedFile = ConvertTo-SKShellArgument -Value $RemoteFile
-    $EscapedHash = ConvertTo-SKShellArgument -Value $Snapshot.SHA256
-
-    $SourceStream = $null
-    $TransferAttempted = $false
-    $Completed = $false
-
-    $Timer = [System.Diagnostics.Stopwatch]::StartNew()
-
+    $TransactionMutex = Enter-SKDeploymentTransactionLock
     try {
 
-        # Reject staging directory reparse points.
-        $CurrentPath = $script:DeploymentConfig.LocalStaging
+        # Verify module initialization.
+        if ($null -eq $script:DeploymentConfig) {
+            throw "Deployment module has not been initialized."
+        }
 
-        while ($CurrentPath) {
+        # Validate snapshot metadata.
+        if ($Snapshot.SnapshotId -cnotmatch '^[a-f0-9]{32}$') {
+            throw "Invalid snapshot identifier."
+        }
 
-            $Item = Get-Item -LiteralPath $CurrentPath -Force
+        if ($Snapshot.SHA256 -cnotmatch '^[a-f0-9]{64}$') {
+            throw "Invalid snapshot checksum."
+        }
+
+        # Reconstruct the expected local snapshot path.
+        $ExpectedPath = Join-Path `
+            $script:DeploymentConfig.LocalStaging `
+            "$($Snapshot.SnapshotId).snapshot"
+
+        if ($Snapshot.SnapshotPath -ne $ExpectedPath) {
+            throw "Unexpected snapshot path."
+        }
+
+        # Validate the remote staging root.
+        $RemoteStaging = $script:DeploymentConfig.RemoteStaging
+
+        if ($RemoteStaging -cnotmatch '^(/[a-zA-Z0-9._-]+)+$' -or
+            $RemoteStaging -match '(^|/)\.\.?(/|$)') {
+            throw "Invalid remote staging path."
+        }
+
+        # Construct a safe remote staging filename.
+        $RemoteFile = "$RemoteStaging/$($Snapshot.SnapshotId).snapshot"
+
+        $EscapedRoot = ConvertTo-SKShellArgument -Value $RemoteStaging
+        $EscapedFile = ConvertTo-SKShellArgument -Value $RemoteFile
+        $EscapedHash = ConvertTo-SKShellArgument -Value $Snapshot.SHA256
+
+        $SourceStream = $null
+        $TransferAttempted = $false
+        $Completed = $false
+
+        $Timer = [System.Diagnostics.Stopwatch]::StartNew()
+
+        try {
+
+            # Reject staging directory reparse points.
+            $CurrentPath = $script:DeploymentConfig.LocalStaging
+
+            while ($CurrentPath) {
+
+                $Item = Get-Item -LiteralPath $CurrentPath -Force
+
+                if (
+                    -not $Item.PSIsContainer -or
+                    ($Item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
+                ) {
+                    throw "Unsafe local staging directory: $CurrentPath"
+                }
+
+                $Parent = [System.IO.Directory]::GetParent($CurrentPath)
+
+                if ($null -eq $Parent) {
+                    break
+                }
+
+                $CurrentPath = $Parent.FullName
+            }
+
+            # Validate the local snapshot filesystem object.
+            $Item = Get-Item -LiteralPath $ExpectedPath -Force
 
             if (
-                -not $Item.PSIsContainer -or
+                $Item.PSIsContainer -or
                 ($Item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
             ) {
-                throw "Unsafe local staging directory: $CurrentPath"
+                throw "Unsafe local snapshot file."
             }
 
-            $Parent = [System.IO.Directory]::GetParent($CurrentPath)
+            # Prevent modification or deletion during transfer.
+            $SourceStream = [System.IO.File]::Open(
+                $ExpectedPath,
+                [System.IO.FileMode]::Open,
+                [System.IO.FileAccess]::Read,
+                [System.IO.FileShare]::Read
+            )
 
-            if ($null -eq $Parent) {
-                break
+            # Verify snapshot integrity before transmission.
+            $LocalHash = (
+                Get-FileHash `
+                    -InputStream $SourceStream `
+                    -Algorithm SHA256
+            ).Hash.ToLowerInvariant()
+
+            if (
+                $LocalHash -cne $Snapshot.SHA256 -or
+                $SourceStream.Length -ne $Snapshot.Size
+            ) {
+                throw "Local snapshot integrity verification failed."
             }
 
-            $CurrentPath = $Parent.FullName
-        }
-
-        # Validate the local snapshot filesystem object.
-        $Item = Get-Item -LiteralPath $ExpectedPath -Force
-
-        if (
-            $Item.PSIsContainer -or
-            ($Item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
-        ) {
-            throw "Unsafe local snapshot file."
-        }
-
-        # Prevent modification or deletion during transfer.
-        $SourceStream = [System.IO.File]::Open(
-            $ExpectedPath,
-            [System.IO.FileMode]::Open,
-            [System.IO.FileAccess]::Read,
-            [System.IO.FileShare]::Read
-        )
-
-        # Verify snapshot integrity before transmission.
-        $LocalHash = (
-            Get-FileHash `
-                -InputStream $SourceStream `
-                -Algorithm SHA256
-        ).Hash.ToLowerInvariant()
-
-        if (
-            $LocalHash -cne $Snapshot.SHA256 -or
-            $SourceStream.Length -ne $Snapshot.Size
-        ) {
-            throw "Local snapshot integrity verification failed."
-        }
-
-        # Validate remote staging directory.
-        $ValidationScript = @'
+            # Validate remote staging directory.
+            $ValidationScript = @'
 set -eu
 
 test -d "$root"
@@ -1107,104 +1111,106 @@ test ! -L "$file"
 echo "STAGING_READY"
 '@
 
-        $ValidationCommand = (
-            "root=$EscapedRoot`n" +
-            "file=$EscapedFile`n" +
-            $ValidationScript
-        ).Replace("`r`n", "`n")
+            $ValidationCommand = (
+                "root=$EscapedRoot`n" +
+                "file=$EscapedFile`n" +
+                $ValidationScript
+            ).Replace("`r`n", "`n")
 
-        $Validation = Invoke-SKDeploymentSSH `
-            -Command $ValidationCommand
+            $Validation = Invoke-SKDeploymentSSH `
+                -Command $ValidationCommand
 
-        if (
-            -not $Validation.Success -or
-            ($Validation.Output -join "`n") -cne 'STAGING_READY'
-        ) {
-            throw "Remote staging validation failed."
-        }
+            if (
+                -not $Validation.Success -or
+                ($Validation.Output -join "`n") -cne 'STAGING_READY'
+            ) {
+                throw "Remote staging validation failed."
+            }
 
-        # Construct secure SCP arguments.
-        $SSHConfig = $script:DeploymentConfig.Config.ssh
-
-        $ScpArguments = @(
-            '-q'
-            '-o'
-            'BatchMode=yes'
-            '-o'
-            'StrictHostKeyChecking=yes'
-            '-o'
-            "ConnectTimeout=$($SSHConfig.connectTimeoutSeconds)"
-            '-o'
-            "ServerAliveInterval=$($SSHConfig.serverAliveIntervalSeconds)"
-            '-o'
-            "ServerAliveCountMax=$($SSHConfig.serverAliveCountMax)"
-            '-S'
-            $script:DeploymentConfig.SshExecutable
-            $ExpectedPath
-            "$($SSHConfig.host):$RemoteFile"
-        )
-
-        # Retrieve the optional SCP bandwidth limit.
-        $BandwidthLimit = [int]$SSHConfig.transferBandwidthLimitKbps
-
-        # Validate the configured bandwidth limit.
-        if ($BandwidthLimit -lt 0) {
-            throw "Invalid SCP bandwidth limit."
-        }
-
-        # Apply the bandwidth limit when explicitly enabled.
-        if ($BandwidthLimit -gt 0) {
+            # Construct secure SCP arguments.
+            $SSHConfig = $script:DeploymentConfig.Config.ssh
 
             $ScpArguments = @(
-                '-l'
-                "$BandwidthLimit"
-            ) + $ScpArguments
-        }
-
-        # Transfer the verified local snapshot with timeout enforcement.
-        $TransferAttempted = $true
-
-        $TransferResult = Invoke-SKNativeProcess `
-            -Executable $script:DeploymentConfig.ScpExecutable `
-            -Arguments $ScpArguments `
-            -TimeoutSeconds $SSHConfig.transferTimeoutSeconds
-
-        # Handle file transfer timeouts.
-        if ($TransferResult.TimedOut) {
-
-            throw (
-                "SCP transfer exceeded the configured timeout " +
-                "of $($TransferResult.TimeoutSeconds) seconds."
+                '-q'
+                '-o'
+                'BatchMode=yes'
+                '-o'
+                'StrictHostKeyChecking=yes'
+                '-o'
+                "ConnectTimeout=$($SSHConfig.connectTimeoutSeconds)"
+                '-o'
+                "ServerAliveInterval=$($SSHConfig.serverAliveIntervalSeconds)"
+                '-o'
+                "ServerAliveCountMax=$($SSHConfig.serverAliveCountMax)"
+                '-S'
+                $script:DeploymentConfig.SshExecutable
+                $ExpectedPath
+                "$($SSHConfig.host):$RemoteFile"
             )
-        }
 
-        # Handle unsuccessful file transfers.
-        if (-not $TransferResult.Success) {
+            # Retrieve the optional SCP bandwidth limit.
+            $BandwidthLimit = [int]$SSHConfig.transferBandwidthLimitKbps
 
-            $TransferOutput = @(
-                $TransferResult.StandardOutput
-                $TransferResult.StandardError
-            ) -join "`n"
+            # Validate the configured bandwidth limit.
+            if ($BandwidthLimit -lt 0) {
+                throw "Invalid SCP bandwidth limit."
+            }
 
-            throw (
-                "SCP transfer failed " +
-                "(exit code $($TransferResult.ExitCode)): " +
-                $TransferOutput.Trim()
-            )
-        }
+            # Apply the bandwidth limit when explicitly enabled.
+            if ($BandwidthLimit -gt 0) {
 
-        # Verify the uploaded snapshot.
-        $VerificationScript = @'
+                $ScpArguments = @(
+                    '-l'
+                    "$BandwidthLimit"
+                ) + $ScpArguments
+            }
+
+            # Transfer the verified local snapshot with timeout enforcement.
+            $TransferAttempted = $true
+
+            $TransferResult = Invoke-SKNativeProcess `
+                -Executable $script:DeploymentConfig.ScpExecutable `
+                -Arguments $ScpArguments `
+                -TimeoutSeconds $SSHConfig.transferTimeoutSeconds
+
+            # Handle file transfer timeouts.
+            if ($TransferResult.TimedOut) {
+
+                throw (
+                    "SCP transfer exceeded the configured timeout " +
+                    "of $($TransferResult.TimeoutSeconds) seconds."
+                )
+            }
+
+            # Handle unsuccessful file transfers.
+            if (-not $TransferResult.Success) {
+
+                $TransferOutput = @(
+                    $TransferResult.StandardOutput
+                    $TransferResult.StandardError
+                ) -join "`n"
+
+                throw (
+                    "SCP transfer failed " +
+                    "(exit code $($TransferResult.ExitCode)): " +
+                    $TransferOutput.Trim()
+                )
+            }
+
+            # Verify the uploaded snapshot.
+            $VerificationScript = @'
 set -eu
 
 test -d "$root"
 test ! -L "$root"
 test "$(realpath -e -- "$root")" = "$root"
 test "$(stat -c %a -- "$root")" = "700"
+test "$(stat -c %u -- "$root")" = "$(id -u)"
 
 test -f "$file"
 test ! -L "$file"
 test "$(stat -c %u -- "$file")" = "$(id -u)"
+test "$(stat -c %h -- "$file")" = "1"
 
 chmod 600 -- "$file"
 
@@ -1218,70 +1224,75 @@ test "$(stat -c %a -- "$file")" = "600"
 echo "TRANSFER_VERIFIED"
 '@
 
-        $VerificationCommand = (
-            "root=$EscapedRoot`n" +
-            "file=$EscapedFile`n" +
-            "expected_hash=$EscapedHash`n" +
-            "expected_size=$([long]$Snapshot.Size)`n" +
-            $VerificationScript
-        ).Replace("`r`n", "`n")
+            $VerificationCommand = (
+                "root=$EscapedRoot`n" +
+                "file=$EscapedFile`n" +
+                "expected_hash=$EscapedHash`n" +
+                "expected_size=$([long]$Snapshot.Size)`n" +
+                $VerificationScript
+            ).Replace("`r`n", "`n")
 
-        $Verification = Invoke-SKDeploymentSSH `
-            -Command $VerificationCommand
+            $Verification = Invoke-SKDeploymentSSH `
+                -Command $VerificationCommand
 
-        if (
-            -not $Verification.Success -or
-            ($Verification.Output -join "`n") -cne 'TRANSFER_VERIFIED'
-        ) {
-            throw "Remote snapshot integrity verification failed."
+            if (
+                -not $Verification.Success -or
+                ($Verification.Output -join "`n") -cne 'TRANSFER_VERIFIED'
+            ) {
+                throw "Remote snapshot integrity verification failed."
+            }
+
+            $Completed = $true
         }
+        finally {
 
-        $Completed = $true
-    }
-    finally {
+            # Release the local snapshot lock.
+            if ($null -ne $SourceStream) {
+                $SourceStream.Dispose()
+            }
 
-        # Release the local snapshot lock.
-        if ($null -ne $SourceStream) {
-            $SourceStream.Dispose()
-        }
+            # Attempt to remove incomplete remote transfers.
+            if ($TransferAttempted -and -not $Completed) {
 
-        # Attempt to remove incomplete remote transfers.
-        if ($TransferAttempted -and -not $Completed) {
+                $CleanupCommand = (
+                    "root=$EscapedRoot; file=$EscapedFile; " +
+                    'test -d "$root" && ' +
+                    'test ! -L "$root" && ' +
+                    'test "$(realpath -e -- "$root")" = "$root" && ' +
+                    'rm -f -- "$file"'
+                )
 
-            $CleanupCommand = (
-                "root=$EscapedRoot; file=$EscapedFile; " +
-                'test -d "$root" && ' +
-                'test ! -L "$root" && ' +
-                'test "$(realpath -e -- "$root")" = "$root" && ' +
-                'rm -f -- "$file"'
-            )
+                try {
+                    $Cleanup = Invoke-SKDeploymentSSH `
+                        -Command $CleanupCommand
 
-            try {
-                $Cleanup = Invoke-SKDeploymentSSH `
-                    -Command $CleanupCommand
-
-                if (-not $Cleanup.Success) {
-                    Write-Warning "Remote snapshot cleanup failed: $RemoteFile"
+                    if (-not $Cleanup.Success) {
+                        Write-Warning "Remote snapshot cleanup failed: $RemoteFile"
+                    }
+                }
+                catch {
+                    Write-Warning "Remote snapshot cleanup unavailable: $RemoteFile"
                 }
             }
-            catch {
-                Write-Warning "Remote snapshot cleanup unavailable: $RemoteFile"
-            }
+
+            $Timer.Stop()
         }
 
-        $Timer.Stop()
+        # Return verified transfer information.
+        return [PSCustomObject]@{
+            SnapshotId           = $Snapshot.SnapshotId
+            RelativePath         = $Snapshot.RelativePath
+            RemotePath           = $RemoteFile
+            SHA256               = $Snapshot.SHA256
+            Size                 = $Snapshot.Size
+            Permissions          = '600'
+            DurationMilliseconds = $Timer.ElapsedMilliseconds
+            Success              = $true
+        }
     }
-
-    # Return verified transfer information.
-    return [PSCustomObject]@{
-        SnapshotId           = $Snapshot.SnapshotId
-        RelativePath         = $Snapshot.RelativePath
-        RemotePath           = $RemoteFile
-        SHA256               = $Snapshot.SHA256
-        Size                 = $Snapshot.Size
-        Permissions          = '600'
-        DurationMilliseconds = $Timer.ElapsedMilliseconds
-        Success              = $true
+    finally {
+        try { $TransactionMutex.ReleaseMutex() }
+        finally { $TransactionMutex.Dispose() }
     }
 }
 
@@ -1311,51 +1322,54 @@ function Install-SKDeploymentSnapshot {
         [PSCustomObject]$Transfer
     )
 
-    # Verify module initialization.
-    if ($null -eq $script:DeploymentConfig) {
-        throw "Deployment module has not been initialized."
-    }
+    $TransactionMutex = Enter-SKDeploymentTransactionLock
+    try {
 
-    # Validate transfer metadata.
-    if ($Transfer.Success -ne $true) {
-        throw "Cannot install an unsuccessful transfer."
-    }
+        # Verify module initialization.
+        if ($null -eq $script:DeploymentConfig) {
+            throw "Deployment module has not been initialized."
+        }
 
-    if ($Transfer.SnapshotId -cnotmatch '^[a-f0-9]{32}$') {
-        throw "Invalid snapshot identifier."
-    }
+        # Validate transfer metadata.
+        if ($Transfer.Success -ne $true) {
+            throw "Cannot install an unsuccessful transfer."
+        }
 
-    if ($Transfer.SHA256 -cnotmatch '^[a-f0-9]{64}$') {
-        throw "Invalid snapshot checksum."
-    }
+        if ($Transfer.SnapshotId -cnotmatch '^[a-f0-9]{32}$') {
+            throw "Invalid snapshot identifier."
+        }
 
-    if ([long]$Transfer.Size -lt 0) {
-        throw "Invalid snapshot size."
-    }
+        if ($Transfer.SHA256 -cnotmatch '^[a-f0-9]{64}$') {
+            throw "Invalid snapshot checksum."
+        }
 
-    # Resolve the application destination.
-    $Destination = Resolve-SKDeploymentRemotePath `
-        -RelativePath $Transfer.RelativePath
+        if ([long]$Transfer.Size -lt 0) {
+            throw "Invalid snapshot size."
+        }
 
-    $RemoteRoot = $script:DeploymentConfig.RemoteApplication
-    $StagingRoot = $script:DeploymentConfig.RemoteStaging
+        # Resolve the application destination.
+        $Destination = Resolve-SKDeploymentRemotePath `
+            -RelativePath $Transfer.RelativePath
 
-    # Reconstruct the expected remote snapshot path.
-    $ExpectedSnapshot = "$StagingRoot/$($Transfer.SnapshotId).snapshot"
+        $RemoteRoot = $script:DeploymentConfig.RemoteApplication
+        $StagingRoot = $script:DeploymentConfig.RemoteStaging
 
-    if ($Transfer.RemotePath -cne $ExpectedSnapshot) {
-        throw "Unexpected remote snapshot path."
-    }
+        # Reconstruct the expected remote snapshot path.
+        $ExpectedSnapshot = "$StagingRoot/$($Transfer.SnapshotId).snapshot"
 
-    # Safely escape remote shell arguments.
-    $EscapedRoot = ConvertTo-SKShellArgument -Value $RemoteRoot
-    $EscapedStaging = ConvertTo-SKShellArgument -Value $StagingRoot
-    $EscapedSnapshot = ConvertTo-SKShellArgument -Value $ExpectedSnapshot
-    $EscapedDestination = ConvertTo-SKShellArgument -Value $Destination
-    $EscapedHash = ConvertTo-SKShellArgument -Value $Transfer.SHA256
+        if ($Transfer.RemotePath -cne $ExpectedSnapshot) {
+            throw "Unexpected remote snapshot path."
+        }
 
-    # Define the atomic installation procedure.
-    $RemoteScript = @'
+        # Safely escape remote shell arguments.
+        $EscapedRoot = ConvertTo-SKShellArgument -Value $RemoteRoot
+        $EscapedStaging = ConvertTo-SKShellArgument -Value $StagingRoot
+        $EscapedSnapshot = ConvertTo-SKShellArgument -Value $ExpectedSnapshot
+        $EscapedDestination = ConvertTo-SKShellArgument -Value $Destination
+        $EscapedHash = ConvertTo-SKShellArgument -Value $Transfer.SHA256
+
+        # Define the atomic installation procedure.
+        $RemoteScript = @'
 set -eu
 umask 077
 
@@ -1363,6 +1377,8 @@ umask 077
 test -d "$root"
 test ! -L "$root"
 test "$(realpath -e -- "$root")" = "$root"
+test "$(stat -c %a -- "$root")" = "700"
+test "$(stat -c %u -- "$root")" = "$(id -u)"
 
 # Validate the staging root.
 test -d "$staging"
@@ -1421,6 +1437,9 @@ while [ -n "$relative" ]; do
         echo "DESTINATION_PARENT_MISSING_OR_INVALID"
         exit 32
     fi
+
+    test "$(stat -c %a -- "$current")" = "700"
+    test "$(stat -c %u -- "$current")" = "$(id -u)"
 done
 
 # Validate the final parent directory.
@@ -1469,41 +1488,46 @@ test ! -L "$snapshot"
 echo "DEPLOYMENT_VERIFIED"
 '@
 
-    # Construct the remote installation command.
-    $Command = (
-        "root=$EscapedRoot`n" +
-        "staging=$EscapedStaging`n" +
-        "snapshot=$EscapedSnapshot`n" +
-        "destination=$EscapedDestination`n" +
-        "expected_hash=$EscapedHash`n" +
-        "expected_size=$([long]$Transfer.Size)`n" +
-        $RemoteScript
-    ).Replace("`r`n", "`n")
+        # Construct the remote installation command.
+        $Command = (
+            "root=$EscapedRoot`n" +
+            "staging=$EscapedStaging`n" +
+            "snapshot=$EscapedSnapshot`n" +
+            "destination=$EscapedDestination`n" +
+            "expected_hash=$EscapedHash`n" +
+            "expected_size=$([long]$Transfer.Size)`n" +
+            $RemoteScript
+        ).Replace("`r`n", "`n")
 
-    # Execute the atomic installation.
-    $Result = Invoke-SKDeploymentSSH -Command $Command
+        # Execute the atomic installation.
+        $Result = Invoke-SKDeploymentSSH -Command $Command
 
-    if (
-        -not $Result.Success -or
-        ($Result.Output -join "`n") -cne 'DEPLOYMENT_VERIFIED'
-    ) {
-        throw (
-            "Atomic deployment failed " +
-            "(exit code $($Result.ExitCode)): " +
-            ($Result.Output -join ' ')
-        )
+        if (
+            -not $Result.Success -or
+            ($Result.Output -join "`n") -cne 'DEPLOYMENT_VERIFIED'
+        ) {
+            throw (
+                "Atomic deployment failed " +
+                "(exit code $($Result.ExitCode)): " +
+                ($Result.Output -join ' ')
+            )
+        }
+
+        # Return the verified deployment result.
+        return [PSCustomObject]@{
+            SnapshotId           = $Transfer.SnapshotId
+            RelativePath         = $Transfer.RelativePath
+            RemotePath           = $Destination
+            SHA256               = $Transfer.SHA256
+            Size                 = $Transfer.Size
+            Permissions          = '600'
+            DurationMilliseconds = $Result.DurationMilliseconds
+            Success              = $true
+        }
     }
-
-    # Return the verified deployment result.
-    return [PSCustomObject]@{
-        SnapshotId           = $Transfer.SnapshotId
-        RelativePath         = $Transfer.RelativePath
-        RemotePath           = $Destination
-        SHA256               = $Transfer.SHA256
-        Size                 = $Transfer.Size
-        Permissions          = '600'
-        DurationMilliseconds = $Result.DurationMilliseconds
-        Success              = $true
+    finally {
+        try { $TransactionMutex.ReleaseMutex() }
+        finally { $TransactionMutex.Dispose() }
     }
 }
 
@@ -1533,36 +1557,39 @@ function New-SKDeploymentRemoteDirectory {
         [string]$RelativePath
     )
 
-    # Verify module initialization.
-    if ($null -eq $script:DeploymentConfig) {
-        throw "Deployment module has not been initialized."
-    }
+    $TransactionMutex = Enter-SKDeploymentTransactionLock
+    try {
 
-    # Verify directory creation is enabled.
-    if ($script:DeploymentConfig.Config.deployment.createDirectories -ne $true) {
-        throw "Remote directory creation is disabled."
-    }
+        # Verify module initialization.
+        if ($null -eq $script:DeploymentConfig) {
+            throw "Deployment module has not been initialized."
+        }
 
-    # Resolve and validate the local directory.
-    $LocalPath = Resolve-SKDeploymentLocalPath `
-        -RelativePath $RelativePath
+        # Verify directory creation is enabled.
+        if ($script:DeploymentConfig.Config.deployment.createDirectories -ne $true) {
+            throw "Remote directory creation is disabled."
+        }
 
-    if (-not (Test-Path -LiteralPath $LocalPath -PathType Container)) {
-        throw "Local application directory not found: $RelativePath"
-    }
+        # Resolve and validate the local directory.
+        $LocalPath = Resolve-SKDeploymentLocalPath `
+            -RelativePath $RelativePath
 
-    # Resolve the remote directory destination.
-    $RemotePath = Resolve-SKDeploymentRemotePath `
-        -RelativePath $RelativePath
+        if (-not (Test-Path -LiteralPath $LocalPath -PathType Container)) {
+            throw "Local application directory not found: $RelativePath"
+        }
 
-    $RemoteRoot = $script:DeploymentConfig.RemoteApplication
+        # Resolve the remote directory destination.
+        $RemotePath = Resolve-SKDeploymentRemotePath `
+            -RelativePath $RelativePath
 
-    # Safely escape remote shell arguments.
-    $EscapedRoot = ConvertTo-SKShellArgument -Value $RemoteRoot
-    $EscapedPath = ConvertTo-SKShellArgument -Value $RemotePath
+        $RemoteRoot = $script:DeploymentConfig.RemoteApplication
 
-    # Define secure remote directory creation.
-    $RemoteScript = @'
+        # Safely escape remote shell arguments.
+        $EscapedRoot = ConvertTo-SKShellArgument -Value $RemoteRoot
+        $EscapedPath = ConvertTo-SKShellArgument -Value $RemotePath
+
+        # Define secure remote directory creation.
+        $RemoteScript = @'
 set -eu
 umask 077
 
@@ -1640,41 +1667,46 @@ done
 printf 'DIRECTORY_VERIFIED:%s\n' "$created"
 '@
 
-    # Construct the remote directory command.
-    $Command = (
-        "root=$EscapedRoot`n" +
-        "destination=$EscapedPath`n" +
-        $RemoteScript
-    ).Replace("`r`n", "`n")
+        # Construct the remote directory command.
+        $Command = (
+            "root=$EscapedRoot`n" +
+            "destination=$EscapedPath`n" +
+            $RemoteScript
+        ).Replace("`r`n", "`n")
 
-    # Execute secure directory creation.
-    $Result = Invoke-SKDeploymentSSH -Command $Command
+        # Execute secure directory creation.
+        $Result = Invoke-SKDeploymentSSH -Command $Command
 
-    $Response = $Result.Output -join "`n"
+        $Response = $Result.Output -join "`n"
 
-    if (
-        -not $Result.Success -or
-        $Response -cnotmatch '^DIRECTORY_VERIFIED:[0-9]+$'
-    ) {
-        throw (
-            "Remote directory deployment failed " +
-            "(exit code $($Result.ExitCode)): " +
-            $Response
-        )
+        if (
+            -not $Result.Success -or
+            $Response -cnotmatch '^DIRECTORY_VERIFIED:[0-9]+$'
+        ) {
+            throw (
+                "Remote directory deployment failed " +
+                "(exit code $($Result.ExitCode)): " +
+                $Response
+            )
+        }
+
+        # Extract the number of newly created directories.
+        $CreatedDirectories = [int]($Response.Split(':')[1])
+
+        # Return the verified directory deployment result.
+        return [PSCustomObject]@{
+            RelativePath         = $RelativePath.Replace('\', '/')
+            LocalPath            = $LocalPath
+            RemotePath           = $RemotePath
+            CreatedDirectories   = $CreatedDirectories
+            Permissions          = '700'
+            DurationMilliseconds = $Result.DurationMilliseconds
+            Success              = $true
+        }
     }
-
-    # Extract the number of newly created directories.
-    $CreatedDirectories = [int]($Response.Split(':')[1])
-
-    # Return the verified directory deployment result.
-    return [PSCustomObject]@{
-        RelativePath         = $RelativePath.Replace('\', '/')
-        LocalPath            = $LocalPath
-        RemotePath           = $RemotePath
-        CreatedDirectories   = $CreatedDirectories
-        Permissions          = '700'
-        DurationMilliseconds = $Result.DurationMilliseconds
-        Success              = $true
+    finally {
+        try { $TransactionMutex.ReleaseMutex() }
+        finally { $TransactionMutex.Dispose() }
     }
 }
 
@@ -1698,190 +1730,207 @@ function Invoke-SKDeployment {
     [CmdletBinding()]
     param (
         [Parameter(Mandatory)]
-        [string]$RelativePath
+        [string]$RelativePath,
+
+        [switch]$TrackRecovery
     )
 
-    # Verify module initialization.
-    if ($null -eq $script:DeploymentConfig) {
-        throw "Deployment module has not been initialized."
-    }
-
-    $NormalizedPath = $RelativePath.Replace('\', '/')
-
-    $Snapshot = $null
-    $Transfer = $null
-
-    $Timer = [System.Diagnostics.Stopwatch]::StartNew()
-
+    $TransactionMutex = Enter-SKDeploymentTransactionLock
     try {
 
-        # Skip excluded application paths.
-        if (Test-SKDeploymentExcluded -RelativePath $NormalizedPath) {
-
-            Write-SKDeploymentLog `
-                -Message "Excluded path skipped: $NormalizedPath"
-
-            return [PSCustomObject]@{
-                RelativePath         = $NormalizedPath
-                Status               = 'SKIPPED'
-                Reason               = 'EXCLUDED'
-                ObjectType           = $null
-                Success              = $true
-                DurationMilliseconds = $Timer.ElapsedMilliseconds
-            }
+        # Verify module initialization.
+        if ($null -eq $script:DeploymentConfig) {
+            throw "Deployment module has not been initialized."
         }
 
-        # Resolve and validate the local source path.
-        $LocalPath = Resolve-SKDeploymentLocalPath `
-            -RelativePath $NormalizedPath
+        $NormalizedPath = $RelativePath.Replace('\', '/')
 
-        # Never propagate local deletions.
-        if (-not (Test-Path -LiteralPath $LocalPath)) {
+        $Snapshot = $null
+        $Transfer = $null
 
-            Write-SKDeploymentLog `
-                -Message "Missing local path skipped: $NormalizedPath"
+        $Timer = [System.Diagnostics.Stopwatch]::StartNew()
 
-            return [PSCustomObject]@{
-                RelativePath         = $NormalizedPath
-                Status               = 'SKIPPED'
-                Reason               = 'MISSING'
-                ObjectType           = $null
-                Success              = $true
-                DurationMilliseconds = $Timer.ElapsedMilliseconds
+        try {
+
+            # Skip excluded application paths.
+            if (Test-SKDeploymentExcluded -RelativePath $NormalizedPath) {
+
+                Write-SKDeploymentLog `
+                    -Message "Excluded path skipped: $NormalizedPath"
+
+                return [PSCustomObject]@{
+                    RelativePath         = $NormalizedPath
+                    Status               = 'SKIPPED'
+                    Reason               = 'EXCLUDED'
+                    ObjectType           = $null
+                    Success              = $true
+                    DurationMilliseconds = $Timer.ElapsedMilliseconds
+                }
             }
-        }
 
-        Write-SKDeploymentLog `
-            -Message "Deployment started: $NormalizedPath"
-
-        # Determine the local filesystem object type.
-        $Item = Get-Item -LiteralPath $LocalPath -Force
-
-        # Deploy a directory.
-        if ($Item.PSIsContainer) {
-
-            $Directory = New-SKDeploymentRemoteDirectory `
+            # Resolve and validate the local source path.
+            $LocalPath = Resolve-SKDeploymentLocalPath `
                 -RelativePath $NormalizedPath
 
+            # Never propagate local deletions.
+            if (-not (Test-Path -LiteralPath $LocalPath)) {
+
+                Write-SKDeploymentLog `
+                    -Message "Missing local path skipped: $NormalizedPath"
+
+                return [PSCustomObject]@{
+                    RelativePath         = $NormalizedPath
+                    Status               = 'SKIPPED'
+                    Reason               = 'MISSING'
+                    ObjectType           = $null
+                    Success              = $true
+                    DurationMilliseconds = $Timer.ElapsedMilliseconds
+                }
+            }
+
             Write-SKDeploymentLog `
-                -Message "Directory verified: $NormalizedPath (Created: $($Directory.CreatedDirectories))" `
+                -Message "Deployment started: $NormalizedPath"
+
+            # Determine the local filesystem object type.
+            $Item = Get-Item -LiteralPath $LocalPath -Force
+
+            # Persist uncertainty before any remote application mutation.
+            if ($TrackRecovery) {
+                Set-SKDeploymentRecoveryMarker -RelativePath $NormalizedPath
+            }
+
+            # Deploy a directory.
+            if ($Item.PSIsContainer) {
+
+                $Directory = New-SKDeploymentRemoteDirectory `
+                    -RelativePath $NormalizedPath
+
+                Write-SKDeploymentLog `
+                    -Message "Directory verified: $NormalizedPath (Created: $($Directory.CreatedDirectories))" `
+                    -Level SUCCESS
+
+                return [PSCustomObject]@{
+                    RelativePath         = $NormalizedPath
+                    RemotePath           = $Directory.RemotePath
+                    Status               = 'DEPLOYED'
+                    RecoveryTracked      = [bool]$TrackRecovery
+                    ObjectType           = 'DIRECTORY'
+                    CreatedDirectories   = $Directory.CreatedDirectories
+                    Success              = $true
+                    DurationMilliseconds = $Timer.ElapsedMilliseconds
+                }
+            }
+
+            # Validate and create the file's parent directories.
+            $ParentPath = [System.IO.Path]::GetDirectoryName(
+                $NormalizedPath
+            )
+
+            if (-not [string]::IsNullOrEmpty($ParentPath)) {
+
+                $null = New-SKDeploymentRemoteDirectory `
+                    -RelativePath $ParentPath
+            }
+
+            # Create a verified local snapshot.
+            $Snapshot = New-SKDeploymentSnapshot `
+                -RelativePath $NormalizedPath
+
+            # Transfer the snapshot to remote staging.
+            $Transfer = Send-SKDeploymentSnapshot `
+                -Snapshot $Snapshot
+
+            # Atomically install the verified snapshot.
+            $Installation = Install-SKDeploymentSnapshot `
+                -Transfer $Transfer
+
+            Write-SKDeploymentLog `
+                -Message "File deployed: $NormalizedPath ($($Installation.Size) bytes)" `
                 -Level SUCCESS
 
+            # Return the deployment result.
             return [PSCustomObject]@{
                 RelativePath         = $NormalizedPath
-                RemotePath           = $Directory.RemotePath
+                RemotePath           = $Installation.RemotePath
                 Status               = 'DEPLOYED'
-                ObjectType           = 'DIRECTORY'
-                CreatedDirectories   = $Directory.CreatedDirectories
+                RecoveryTracked      = [bool]$TrackRecovery
+                ObjectType           = 'FILE'
+                SHA256               = $Installation.SHA256
+                Size                 = $Installation.Size
                 Success              = $true
                 DurationMilliseconds = $Timer.ElapsedMilliseconds
             }
         }
+        catch {
 
-        # Validate and create the file's parent directories.
-        $ParentPath = [System.IO.Path]::GetDirectoryName(
-            $NormalizedPath
-        )
+            Write-SKDeploymentLog `
+                -Message "Deployment failed: $NormalizedPath - $($_.Exception.Message)" `
+                -Level ERROR
 
-        if (-not [string]::IsNullOrEmpty($ParentPath)) {
-
-            $null = New-SKDeploymentRemoteDirectory `
-                -RelativePath $ParentPath
+            throw
         }
+        finally {
 
-        # Create a verified local snapshot.
-        $Snapshot = New-SKDeploymentSnapshot `
-            -RelativePath $NormalizedPath
+            # Remove any remaining remote staging file.
+            if ($null -ne $Transfer) {
 
-        # Transfer the snapshot to remote staging.
-        $Transfer = Send-SKDeploymentSnapshot `
-            -Snapshot $Snapshot
+                try {
 
-        # Atomically install the verified snapshot.
-        $Installation = Install-SKDeploymentSnapshot `
-            -Transfer $Transfer
+                    $Root = ConvertTo-SKShellArgument `
+                        -Value $script:DeploymentConfig.RemoteStaging
 
-        Write-SKDeploymentLog `
-            -Message "File deployed: $NormalizedPath ($($Installation.Size) bytes)" `
-            -Level SUCCESS
+                    $RemoteFile = ConvertTo-SKShellArgument `
+                        -Value $Transfer.RemotePath
 
-        # Return the deployment result.
-        return [PSCustomObject]@{
-            RelativePath         = $NormalizedPath
-            RemotePath           = $Installation.RemotePath
-            Status               = 'DEPLOYED'
-            ObjectType           = 'FILE'
-            SHA256               = $Installation.SHA256
-            Size                 = $Installation.Size
-            Success              = $true
-            DurationMilliseconds = $Timer.ElapsedMilliseconds
+                    $CleanupCommand = (
+                        "root=$Root; file=$RemoteFile; " +
+                        'test -d "$root" && ' +
+                        'test ! -L "$root" && ' +
+                        'test "$(realpath -e -- "$root")" = "$root" && ' +
+                        'rm -f -- "$file"'
+                    )
+
+                    $Cleanup = Invoke-SKDeploymentSSH `
+                        -Command $CleanupCommand
+
+                    if (-not $Cleanup.Success) {
+                        throw "Remote staging cleanup failed."
+                    }
+                }
+                catch {
+
+                    Write-SKDeploymentLog `
+                        -Message "Remote staging cleanup failed: $($Transfer.RemotePath)" `
+                        -Level WARNING
+                }
+            }
+
+            # Remove the local staging snapshot.
+            if ($null -ne $Snapshot) {
+
+                try {
+
+                    if (Test-Path -LiteralPath $Snapshot.SnapshotPath) {
+
+                        Remove-Item `
+                            -LiteralPath $Snapshot.SnapshotPath `
+                            -Force
+                    }
+                }
+                catch {
+
+                    Write-SKDeploymentLog `
+                        -Message "Local staging cleanup failed: $($Snapshot.SnapshotPath)" `
+                        -Level WARNING
+                }
+            }
+
+            $Timer.Stop()
         }
-    }
-    catch {
-
-        Write-SKDeploymentLog `
-            -Message "Deployment failed: $NormalizedPath - $($_.Exception.Message)" `
-            -Level ERROR
-
-        throw
     }
     finally {
-
-        # Remove any remaining remote staging file.
-        if ($null -ne $Transfer) {
-
-            try {
-
-                $Root = ConvertTo-SKShellArgument `
-                    -Value $script:DeploymentConfig.RemoteStaging
-
-                $RemoteFile = ConvertTo-SKShellArgument `
-                    -Value $Transfer.RemotePath
-
-                $CleanupCommand = (
-                    "root=$Root; file=$RemoteFile; " +
-                    'test -d "$root" && ' +
-                    'test ! -L "$root" && ' +
-                    'test "$(realpath -e -- "$root")" = "$root" && ' +
-                    'rm -f -- "$file"'
-                )
-
-                $Cleanup = Invoke-SKDeploymentSSH `
-                    -Command $CleanupCommand
-
-                if (-not $Cleanup.Success) {
-                    throw "Remote staging cleanup failed."
-                }
-            }
-            catch {
-
-                Write-SKDeploymentLog `
-                    -Message "Remote staging cleanup failed: $($Transfer.RemotePath)" `
-                    -Level WARNING
-            }
-        }
-
-        # Remove the local staging snapshot.
-        if ($null -ne $Snapshot) {
-
-            try {
-
-                if (Test-Path -LiteralPath $Snapshot.SnapshotPath) {
-
-                    Remove-Item `
-                        -LiteralPath $Snapshot.SnapshotPath `
-                        -Force
-                }
-            }
-            catch {
-
-                Write-SKDeploymentLog `
-                    -Message "Local staging cleanup failed: $($Snapshot.SnapshotPath)" `
-                    -Level WARNING
-            }
-        }
-
-        $Timer.Stop()
+        try { $TransactionMutex.ReleaseMutex() }
+        finally { $TransactionMutex.Dispose() }
     }
 }
 
@@ -1908,106 +1957,117 @@ function Invoke-SKDeploymentWithRetry {
     [CmdletBinding()]
     param (
         [Parameter(Mandatory)]
-        [string]$RelativePath
+        [string]$RelativePath,
+
+        [switch]$TrackRecovery
     )
 
-    # Verify module initialization.
-    if ($null -eq $script:DeploymentConfig) {
-        throw "Deployment module has not been initialized."
-    }
-
-    # Retrieve retry configuration.
-    $MaxRetries = [int]$script:DeploymentConfig.Config.deployment.maxRetries
-    $RetryDelay = [int]$script:DeploymentConfig.Config.deployment.retryDelaySeconds
-
-    # Validate retry configuration.
-    if ($MaxRetries -lt 0 -or $MaxRetries -gt 10) {
-        throw "Invalid deployment retry count."
-    }
-
-    if ($RetryDelay -lt 1 -or $RetryDelay -gt 300) {
-        throw "Invalid deployment retry delay."
-    }
-
-    # Validate paths before entering the retry loop.
-    # Invalid and unsafe paths should fail immediately.
-    if (-not (Test-SKDeploymentExcluded -RelativePath $RelativePath)) {
-
-        $null = Resolve-SKDeploymentLocalPath `
-            -RelativePath $RelativePath
-    }
-
-    # The initial attempt is not counted as a retry.
-    $MaxAttempts = $MaxRetries + 1
-
-    $Timer = [System.Diagnostics.Stopwatch]::StartNew()
-
+    $TransactionMutex = Enter-SKDeploymentTransactionLock
     try {
 
-        for ($Attempt = 1; $Attempt -le $MaxAttempts; $Attempt++) {
+        # Verify module initialization.
+        if ($null -eq $script:DeploymentConfig) {
+            throw "Deployment module has not been initialized."
+        }
 
-            try {
+        # Retrieve retry configuration.
+        $MaxRetries = [int]$script:DeploymentConfig.Config.deployment.maxRetries
+        $RetryDelay = [int]$script:DeploymentConfig.Config.deployment.retryDelaySeconds
 
-                Write-SKDeploymentLog `
-                    -Message "Deployment attempt $Attempt/$MaxAttempts`: $RelativePath"
+        # Validate retry configuration.
+        if ($MaxRetries -lt 0 -or $MaxRetries -gt 10) {
+            throw "Invalid deployment retry count."
+        }
 
-                # Execute a fresh deployment operation.
-                $Result = Invoke-SKDeployment `
-                    -RelativePath $RelativePath
+        if ($RetryDelay -lt 1 -or $RetryDelay -gt 300) {
+            throw "Invalid deployment retry delay."
+        }
 
-                # Include retry information in the result.
-                $Result | Add-Member `
-                    -NotePropertyName Attempts `
-                    -NotePropertyValue $Attempt `
-                    -Force
+        # Validate paths before entering the retry loop.
+        # Invalid and unsafe paths should fail immediately.
+        if (-not (Test-SKDeploymentExcluded -RelativePath $RelativePath)) {
 
-                $Result | Add-Member `
-                    -NotePropertyName Retries `
-                    -NotePropertyValue ($Attempt - 1) `
-                    -Force
+            $null = Resolve-SKDeploymentLocalPath `
+                -RelativePath $RelativePath
+        }
 
-                $Result | Add-Member `
-                    -NotePropertyName TotalDurationMilliseconds `
-                    -NotePropertyValue $Timer.ElapsedMilliseconds `
-                    -Force
+        # The initial attempt is not counted as a retry.
+        $MaxAttempts = $MaxRetries + 1
 
-                return $Result
-            }
-            catch {
+        $Timer = [System.Diagnostics.Stopwatch]::StartNew()
 
-                $Failure = $_
+        try {
 
-                # Stop when all attempts are exhausted.
-                if ($Attempt -ge $MaxAttempts) {
+            for ($Attempt = 1; $Attempt -le $MaxAttempts; $Attempt++) {
+
+                try {
 
                     Write-SKDeploymentLog `
-                        -Message "Deployment attempts exhausted: $RelativePath" `
-                        -Level ERROR
+                        -Message "Deployment attempt $Attempt/$MaxAttempts`: $RelativePath"
 
-                    throw
+                    # Execute a fresh deployment operation.
+                    $Result = Invoke-SKDeployment `
+                        -RelativePath $RelativePath `
+                        -TrackRecovery:$TrackRecovery
+
+                    # Include retry information in the result.
+                    $Result | Add-Member `
+                        -NotePropertyName Attempts `
+                        -NotePropertyValue $Attempt `
+                        -Force
+
+                    $Result | Add-Member `
+                        -NotePropertyName Retries `
+                        -NotePropertyValue ($Attempt - 1) `
+                        -Force
+
+                    $Result | Add-Member `
+                        -NotePropertyName TotalDurationMilliseconds `
+                        -NotePropertyValue $Timer.ElapsedMilliseconds `
+                        -Force
+
+                    return $Result
                 }
+                catch {
 
-                # Revalidate the local path before retrying.
-                if (-not (Test-SKDeploymentExcluded -RelativePath $RelativePath)) {
+                    $Failure = $_
 
-                    $null = Resolve-SKDeploymentLocalPath `
-                        -RelativePath $RelativePath
+                    # Stop when all attempts are exhausted.
+                    if ($Attempt -ge $MaxAttempts) {
+
+                        Write-SKDeploymentLog `
+                            -Message "Deployment attempts exhausted: $RelativePath" `
+                            -Level ERROR
+
+                        throw
+                    }
+
+                    # Revalidate the local path before retrying.
+                    if (-not (Test-SKDeploymentExcluded -RelativePath $RelativePath)) {
+
+                        $null = Resolve-SKDeploymentLocalPath `
+                            -RelativePath $RelativePath
+                    }
+
+                    Write-SKDeploymentLog `
+                        -Message "Attempt $Attempt failed: $($Failure.Exception.Message)" `
+                        -Level WARNING
+
+                    Write-SKDeploymentLog `
+                        -Message "Retrying in $RetryDelay seconds: $RelativePath" `
+                        -Level WARNING
+
+                    Start-Sleep -Seconds $RetryDelay
                 }
-
-                Write-SKDeploymentLog `
-                    -Message "Attempt $Attempt failed: $($Failure.Exception.Message)" `
-                    -Level WARNING
-
-                Write-SKDeploymentLog `
-                    -Message "Retrying in $RetryDelay seconds: $RelativePath" `
-                    -Level WARNING
-
-                Start-Sleep -Seconds $RetryDelay
             }
+        }
+        finally {
+            $Timer.Stop()
         }
     }
     finally {
-        $Timer.Stop()
+        try { $TransactionMutex.ReleaseMutex() }
+        finally { $TransactionMutex.Dispose() }
     }
 }
 
@@ -2269,6 +2329,11 @@ function Get-SKDeploymentInventory {
                 )
             }
             catch {
+
+                # An unreadable application root is not a partial inventory.
+                if ($CurrentDirectory -eq $Root) {
+                    throw
+                }
 
                 $Errors.Add([PSCustomObject]@{
                     Path    = $CurrentDirectory
@@ -2845,213 +2910,221 @@ function Save-SKDeploymentState {
         [PSCustomObject]$State
     )
 
-    # Verify module initialization.
-    if ($null -eq $script:DeploymentConfig) {
-        throw "Deployment module has not been initialized."
-    }
-
-    $Timer = [System.Diagnostics.Stopwatch]::StartNew()
-
-    $TemporaryPath = $null
-    $TemporaryCreated = $false
-
+    $TransactionMutex = Enter-SKDeploymentTransactionLock
     try {
 
-        # Validate the synchronization state.
-        $null = Test-SKDeploymentState -State $State
+        # Verify module initialization.
+        if ($null -eq $script:DeploymentConfig) {
+            throw "Deployment module has not been initialized."
+        }
 
-        # Resolve the secure state destination.
-        $StatePath = Resolve-SKDeploymentStatePath
+        $Timer = [System.Diagnostics.Stopwatch]::StartNew()
 
-        $StateDirectory = [System.IO.Path]::GetDirectoryName(
-            $StatePath
-        )
-
-        # Serialize the validated state.
-        $Json = $State | ConvertTo-Json `
-            -Depth 20 `
-            -ErrorAction Stop
-
-        $Json += "`n"
-
-        # Encode JSON as UTF-8 without BOM.
-        $Encoding = [System.Text.UTF8Encoding]::new($false)
-
-        $Bytes = $Encoding.GetBytes($Json)
-
-        # Calculate the expected content checksum.
-        $ExpectedHash = [System.Convert]::ToHexString(
-            [System.Security.Cryptography.SHA256]::HashData($Bytes)
-        ).ToLowerInvariant()
-
-        # Generate a unique temporary filename.
-        $TemporaryName = (
-            ".deployment-state-" +
-            [guid]::NewGuid().ToString('N') +
-            ".tmp"
-        )
-
-        $TemporaryPath = Join-Path `
-            $StateDirectory `
-            $TemporaryName
-
-        # Revalidate the state destination before writing.
-        $null = Resolve-SKDeploymentStatePath
-
-        # Create a new temporary file without overwriting
-        # any existing filesystem object.
-        $Stream = [System.IO.File]::Open(
-            $TemporaryPath,
-            [System.IO.FileMode]::CreateNew,
-            [System.IO.FileAccess]::ReadWrite,
-            [System.IO.FileShare]::None
-        )
-
-        $TemporaryCreated = $true
+        $TemporaryPath = $null
+        $TemporaryCreated = $false
 
         try {
 
-            # Write the complete serialized state.
-            $Stream.Write(
-                $Bytes,
-                0,
-                $Bytes.Length
+            # Validate the synchronization state.
+            $null = Test-SKDeploymentState -State $State
+
+            # Resolve the secure state destination.
+            $StatePath = Resolve-SKDeploymentStatePath
+
+            $StateDirectory = [System.IO.Path]::GetDirectoryName(
+                $StatePath
             )
 
-            # Flush buffered data to the storage device.
-            $Stream.Flush($true)
+            # Serialize the validated state.
+            $Json = $State | ConvertTo-Json `
+                -Depth 20 `
+                -ErrorAction Stop
 
-            # Verify the written file size.
-            if ($Stream.Length -ne $Bytes.Length) {
-                throw "Temporary state file size mismatch."
+            $Json += "`n"
+
+            # Encode JSON as UTF-8 without BOM.
+            $Encoding = [System.Text.UTF8Encoding]::new($false)
+
+            $Bytes = $Encoding.GetBytes($Json)
+
+            # Calculate the expected content checksum.
+            $ExpectedHash = [System.Convert]::ToHexString(
+                [System.Security.Cryptography.SHA256]::HashData($Bytes)
+            ).ToLowerInvariant()
+
+            # Generate a unique temporary filename.
+            $TemporaryName = (
+                ".deployment-state-" +
+                [guid]::NewGuid().ToString('N') +
+                ".tmp"
+            )
+
+            $TemporaryPath = Join-Path `
+                $StateDirectory `
+                $TemporaryName
+
+            # Revalidate the state destination before writing.
+            $null = Resolve-SKDeploymentStatePath
+
+            # Create a new temporary file without overwriting
+            # any existing filesystem object.
+            $Stream = [System.IO.File]::Open(
+                $TemporaryPath,
+                [System.IO.FileMode]::CreateNew,
+                [System.IO.FileAccess]::ReadWrite,
+                [System.IO.FileShare]::None
+            )
+
+            $TemporaryCreated = $true
+
+            try {
+
+                # Write the complete serialized state.
+                $Stream.Write(
+                    $Bytes,
+                    0,
+                    $Bytes.Length
+                )
+
+                # Flush buffered data to the storage device.
+                $Stream.Flush($true)
+
+                # Verify the written file size.
+                if ($Stream.Length -ne $Bytes.Length) {
+                    throw "Temporary state file size mismatch."
+                }
+
+                # Independently verify the written content.
+                $Stream.Position = 0
+
+                $ActualHash = (
+                    Get-FileHash `
+                        -InputStream $Stream `
+                        -Algorithm SHA256
+                ).Hash.ToLowerInvariant()
+
+                if ($ActualHash -cne $ExpectedHash) {
+                    throw "Temporary state file checksum mismatch."
+                }
+            }
+            finally {
+
+                $Stream.Dispose()
             }
 
-            # Independently verify the written content.
-            $Stream.Position = 0
+            # Revalidate the destination immediately before
+            # installing the temporary state file.
+            $VerifiedPath = Resolve-SKDeploymentStatePath
 
-            $ActualHash = (
+            if ($VerifiedPath -cne $StatePath) {
+                throw "Synchronization state destination changed."
+            }
+
+            # Verify the temporary filesystem object.
+            $TemporaryItem = Get-Item `
+                -LiteralPath $TemporaryPath `
+                -Force
+
+            if (
+                $TemporaryItem.PSIsContainer -or
+                ($TemporaryItem.Attributes -band
+                 [System.IO.FileAttributes]::ReparsePoint)
+            ) {
+                throw "Invalid temporary synchronization state file."
+            }
+
+            # Atomically replace an existing state file.
+            if ([System.IO.File]::Exists($StatePath)) {
+
+                # Pass an actual null string to the .NET method.
+                # No backup file is requested.
+                [System.IO.File]::Replace(
+                    $TemporaryPath,
+                    $StatePath,
+                    [System.Management.Automation.Language.NullString]::Value
+                )
+            }
+            else {
+
+                # Install the initial state without overwriting
+                # an unexpectedly created destination.
+                [System.IO.File]::Move(
+                    $TemporaryPath,
+                    $StatePath
+                )
+            }
+
+            $TemporaryCreated = $false
+
+            # Verify the installed state file.
+            $null = Resolve-SKDeploymentStatePath
+
+            $InstalledHash = (
                 Get-FileHash `
-                    -InputStream $Stream `
+                    -LiteralPath $StatePath `
                     -Algorithm SHA256
             ).Hash.ToLowerInvariant()
 
-            if ($ActualHash -cne $ExpectedHash) {
-                throw "Temporary state file checksum mismatch."
+            if ($InstalledHash -cne $ExpectedHash) {
+                throw "Installed synchronization state checksum mismatch."
+            }
+
+            $Timer.Stop()
+
+            return [PSCustomObject]@{
+                StatePath            = $StatePath
+                SchemaVersion        = $State.SchemaVersion
+                EntryCount           = $State.Entries.Count
+                Size                 = $Bytes.Length
+                SHA256               = $InstalledHash
+                DurationMilliseconds = $Timer.ElapsedMilliseconds
+                Success              = $true
             }
         }
         finally {
 
-            $Stream.Dispose()
-        }
+            # Remove an incomplete temporary state file.
+            if (
+                $TemporaryCreated -and
+                $null -ne $TemporaryPath
+            ) {
 
-        # Revalidate the destination immediately before
-        # installing the temporary state file.
-        $VerifiedPath = Resolve-SKDeploymentStatePath
+                try {
 
-        if ($VerifiedPath -cne $StatePath) {
-            throw "Synchronization state destination changed."
-        }
+                    $null = Resolve-SKDeploymentStatePath
 
-        # Verify the temporary filesystem object.
-        $TemporaryItem = Get-Item `
-            -LiteralPath $TemporaryPath `
-            -Force
+                    $TemporaryItem = Get-Item `
+                        -LiteralPath $TemporaryPath `
+                        -Force `
+                        -ErrorAction SilentlyContinue
 
-        if (
-            $TemporaryItem.PSIsContainer -or
-            ($TemporaryItem.Attributes -band
-             [System.IO.FileAttributes]::ReparsePoint)
-        ) {
-            throw "Invalid temporary synchronization state file."
-        }
+                    if (
+                        $null -ne $TemporaryItem -and
+                        -not $TemporaryItem.PSIsContainer -and
+                        -not ($TemporaryItem.Attributes -band
+                              [System.IO.FileAttributes]::ReparsePoint)
+                    ) {
 
-        # Atomically replace an existing state file.
-        if ([System.IO.File]::Exists($StatePath)) {
+                        Remove-Item `
+                            -LiteralPath $TemporaryPath `
+                            -Force `
+                            -ErrorAction Stop
+                    }
+                }
+                catch {
 
-            # Pass an actual null string to the .NET method.
-            # No backup file is requested.
-            [System.IO.File]::Replace(
-                $TemporaryPath,
-                $StatePath,
-                [System.Management.Automation.Language.NullString]::Value
-            )
-        }
-        else {
+                    Write-SKDeploymentLog `
+                        -Message "Temporary state cleanup failed: $($_.Exception.Message)" `
+                        -Level WARNING
+                }
+            }
 
-            # Install the initial state without overwriting
-            # an unexpectedly created destination.
-            [System.IO.File]::Move(
-                $TemporaryPath,
-                $StatePath
-            )
-        }
-
-        $TemporaryCreated = $false
-
-        # Verify the installed state file.
-        $null = Resolve-SKDeploymentStatePath
-
-        $InstalledHash = (
-            Get-FileHash `
-                -LiteralPath $StatePath `
-                -Algorithm SHA256
-        ).Hash.ToLowerInvariant()
-
-        if ($InstalledHash -cne $ExpectedHash) {
-            throw "Installed synchronization state checksum mismatch."
-        }
-
-        $Timer.Stop()
-
-        return [PSCustomObject]@{
-            StatePath            = $StatePath
-            SchemaVersion        = $State.SchemaVersion
-            EntryCount           = $State.Entries.Count
-            Size                 = $Bytes.Length
-            SHA256               = $InstalledHash
-            DurationMilliseconds = $Timer.ElapsedMilliseconds
-            Success              = $true
+            $Timer.Stop()
         }
     }
     finally {
-
-        # Remove an incomplete temporary state file.
-        if (
-            $TemporaryCreated -and
-            $null -ne $TemporaryPath
-        ) {
-
-            try {
-
-                $null = Resolve-SKDeploymentStatePath
-
-                $TemporaryItem = Get-Item `
-                    -LiteralPath $TemporaryPath `
-                    -Force `
-                    -ErrorAction SilentlyContinue
-
-                if (
-                    $null -ne $TemporaryItem -and
-                    -not $TemporaryItem.PSIsContainer -and
-                    -not ($TemporaryItem.Attributes -band
-                          [System.IO.FileAttributes]::ReparsePoint)
-                ) {
-
-                    Remove-Item `
-                        -LiteralPath $TemporaryPath `
-                        -Force `
-                        -ErrorAction Stop
-                }
-            }
-            catch {
-
-                Write-SKDeploymentLog `
-                    -Message "Temporary state cleanup failed: $($_.Exception.Message)" `
-                    -Level WARNING
-            }
-        }
-
-        $Timer.Stop()
+        try { $TransactionMutex.ReleaseMutex() }
+        finally { $TransactionMutex.Dispose() }
     }
 }
 
@@ -3366,112 +3439,267 @@ function Update-SKDeploymentState {
         [PSCustomObject]$DeploymentResult
     )
 
-    # Validate the current synchronization state.
-    $null = Test-SKDeploymentState -State $State
-
-    # Never record unsuccessful deployments.
-    if ($DeploymentResult.Success -ne $true) {
-        throw "Cannot record an unsuccessful deployment."
-    }
-
-    # Preserve state when deployment was skipped.
-    if ($DeploymentResult.Status -ceq 'SKIPPED') {
-
-        return [PSCustomObject]@{
-            Status       = 'SKIPPED'
-            RelativePath = $DeploymentResult.RelativePath
-            EntryCount   = $State.Entries.Count
-            Success      = $true
-        }
-    }
-
-    if ($DeploymentResult.Status -cne 'DEPLOYED') {
-        throw "Unexpected deployment result status."
-    }
-
-    $RelativePath = $DeploymentResult.RelativePath
-
-    # Validate the deployment destination.
-    $ExpectedRemotePath = Resolve-SKDeploymentRemotePath `
-        -RelativePath $RelativePath
-
-    if ($DeploymentResult.RemotePath -cne $ExpectedRemotePath) {
-        throw "Deployment result remote path mismatch."
-    }
-
-    # Build state metadata from the verified deployment result.
-    switch -CaseSensitive ($DeploymentResult.ObjectType) {
-
-        'FILE' {
-
-            $Entry = @{
-                ObjectType = 'FILE'
-                Size       = $DeploymentResult.Size
-                SHA256     = $DeploymentResult.SHA256
-            }
-        }
-
-        'DIRECTORY' {
-
-            $Entry = @{
-                ObjectType = 'DIRECTORY'
-            }
-        }
-
-        default {
-
-            throw "Unsupported deployment result object type."
-        }
-    }
-
-    # Preserve the previous state in case saving fails.
-    $PreviousUpdatedUtc = $State.UpdatedUtc
-
-    $PreviousEntries = [System.Collections.Generic.Dictionary[string, object]]::new(
-        $State.Entries,
-        [System.StringComparer]::Ordinal
-    )
-
+    $TransactionMutex = Enter-SKDeploymentTransactionLock
     try {
 
-        # Remove previous capitalization variants.
-        foreach ($ExistingPath in @($State.Entries.Keys)) {
+        # Validate the current synchronization state.
+        $null = Test-SKDeploymentState -State $State
 
-            if (
-                $ExistingPath -ieq $RelativePath -and
-                $ExistingPath -cne $RelativePath
-            ) {
+        # Never record unsuccessful deployments.
+        if ($DeploymentResult.Success -ne $true) {
+            throw "Cannot record an unsuccessful deployment."
+        }
 
-                $null = $State.Entries.Remove($ExistingPath)
+        # Preserve state when deployment was skipped.
+        if ($DeploymentResult.Status -ceq 'SKIPPED') {
+
+            return [PSCustomObject]@{
+                Status       = 'SKIPPED'
+                RelativePath = $DeploymentResult.RelativePath
+                EntryCount   = $State.Entries.Count
+                Success      = $true
             }
         }
 
-        # Record the successfully deployed object.
-        $State.Entries[$RelativePath] = $Entry
+        if ($DeploymentResult.Status -cne 'DEPLOYED') {
+            throw "Unexpected deployment result status."
+        }
 
-        $State.UpdatedUtc = [DateTime]::UtcNow.ToString('o')
+        $RelativePath = $DeploymentResult.RelativePath
 
-        # Validate and atomically persist the updated state.
-        $SaveResult = Save-SKDeploymentState -State $State
+        # Validate the deployment destination.
+        $ExpectedRemotePath = Resolve-SKDeploymentRemotePath `
+            -RelativePath $RelativePath
+
+        if ($DeploymentResult.RemotePath -cne $ExpectedRemotePath) {
+            throw "Deployment result remote path mismatch."
+        }
+
+        # Build state metadata from the verified deployment result.
+        switch -CaseSensitive ($DeploymentResult.ObjectType) {
+
+            'FILE' {
+
+                $Entry = @{
+                    ObjectType = 'FILE'
+                    Size       = $DeploymentResult.Size
+                    SHA256     = $DeploymentResult.SHA256
+                }
+            }
+
+            'DIRECTORY' {
+
+                $Entry = @{
+                    ObjectType = 'DIRECTORY'
+                }
+            }
+
+            default {
+
+                throw "Unsupported deployment result object type."
+            }
+        }
+
+        # Reject stale state supplied by a separate manual caller. Managed
+        # transactions hold the lock from the initial read through this write.
+        if (Test-Path -LiteralPath (Resolve-SKDeploymentStatePath)) {
+            $Persisted = Get-SKDeploymentState
+            if ($State.CreatedUtc -cne $Persisted.CreatedUtc -or
+                $State.UpdatedUtc -cne $Persisted.UpdatedUtc) {
+                throw "Synchronization state is stale; reload it and repeat a tracked deployment inside a transaction."
+            }
+        }
+
+        # Preserve the previous state in case saving fails.
+        $PreviousUpdatedUtc = $State.UpdatedUtc
+
+        $PreviousEntries = [System.Collections.Generic.Dictionary[string, object]]::new(
+            $State.Entries,
+            [System.StringComparer]::Ordinal
+        )
+
+        try {
+
+            # Remove previous capitalization variants.
+            foreach ($ExistingPath in @($State.Entries.Keys)) {
+
+                if (
+                    $ExistingPath -ieq $RelativePath -and
+                    $ExistingPath -cne $RelativePath
+                ) {
+
+                    $null = $State.Entries.Remove($ExistingPath)
+                }
+            }
+
+            # Record the successfully deployed object.
+            $State.Entries[$RelativePath] = $Entry
+
+            $State.UpdatedUtc = [DateTime]::UtcNow.ToString('o')
+
+            # Validate and atomically persist the updated state.
+            $SaveResult = Save-SKDeploymentState -State $State
+        }
+        catch {
+
+            # Restore the previous in-memory state.
+            $State.Entries = $PreviousEntries
+            $State.UpdatedUtc = $PreviousUpdatedUtc
+
+            throw
+        }
+
+        # Clear only after the installed state was independently verified by Save.
+        # A failure here leaves a conservative recovery candidate.
+        if ($null -ne $DeploymentResult.PSObject.Properties['RecoveryTracked'] -and
+            $DeploymentResult.RecoveryTracked -eq $true) {
+            Clear-SKDeploymentRecoveryMarker -RelativePath $RelativePath
+        }
+
+        return [PSCustomObject]@{
+            Status               = 'UPDATED'
+            RelativePath         = $RelativePath
+            ObjectType           = $DeploymentResult.ObjectType
+            EntryCount           = $State.Entries.Count
+            StatePath            = $SaveResult.StatePath
+            SHA256               = $SaveResult.SHA256
+            DurationMilliseconds = $SaveResult.DurationMilliseconds
+            Success              = $true
+        }
     }
-    catch {
-
-        # Restore the previous in-memory state.
-        $State.Entries = $PreviousEntries
-        $State.UpdatedUtc = $PreviousUpdatedUtc
-
-        throw
+    finally {
+        try { $TransactionMutex.ReleaseMutex() }
+        finally { $TransactionMutex.Dispose() }
     }
+}
 
-    return [PSCustomObject]@{
-        Status               = 'UPDATED'
-        RelativePath         = $RelativePath
-        ObjectType           = $DeploymentResult.ObjectType
-        EntryCount           = $State.Entries.Count
-        StatePath            = $SaveResult.StatePath
-        SHA256               = $SaveResult.SHA256
-        DurationMilliseconds = $SaveResult.DurationMilliseconds
-        Success              = $true
+
+# Recovery markers are independent of the state schema. Each marker is
+# installed atomically before remote mutation and survives process restart.
+# Managed writers hold the workspace transaction lock.
+function Get-SKDeploymentRecoveryMarkerPath {
+    param ([Parameter(Mandatory)][string]$RelativePath)
+
+    $StatePath = Resolve-SKDeploymentStatePath
+    $Hash = [Convert]::ToHexString(
+        [Security.Cryptography.SHA256]::HashData(
+            [Text.Encoding]::UTF8.GetBytes($RelativePath)
+        )
+    ).ToLowerInvariant()
+    return "$StatePath.recovery-$Hash.json"
+}
+
+function Read-SKDeploymentRecoveryMarker {
+    param ([Parameter(Mandatory)][string]$Path)
+
+    $Item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if ($Item -isnot [IO.FileInfo] -or
+        ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Unsafe deployment recovery marker: $Path"
+    }
+    $Stream = [IO.File]::Open($Path, [IO.FileMode]::Open,
+        [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        if ($Stream.Length -gt 65536) {
+            throw "Deployment recovery marker is too large."
+        }
+        $Reader = [IO.StreamReader]::new($Stream,
+            [Text.UTF8Encoding]::new($false, $true), $false, 4096, $true)
+        try { $Json = $Reader.ReadToEnd() }
+        finally { $Reader.Dispose() }
+    }
+    finally { $Stream.Dispose() }
+
+    $null = Test-SKDeploymentStateJson -Json $Json
+    $Record = ConvertFrom-Json -InputObject $Json -AsHashtable -DateKind String -NoEnumerate
+    if ($Record -isnot [Collections.IDictionary] -or $Record.Count -ne 4) {
+        throw "Invalid deployment recovery marker structure."
+    }
+    foreach ($Key in @('RelativePath', 'ProjectName', 'RemoteHost', 'RemoteApplication')) {
+        if ($Key -cnotin $Record.Keys -or $Record[$Key] -isnot [string] -or
+            [string]::IsNullOrWhiteSpace($Record[$Key])) {
+            throw "Invalid deployment recovery marker field: $Key"
+        }
+    }
+    if ($Record.ProjectName -cne $script:DeploymentConfig.ProjectName -or
+        $Record.RemoteHost -cne $script:DeploymentConfig.Config.ssh.host -or
+        $Record.RemoteApplication -cne $script:DeploymentConfig.RemoteApplication) {
+        throw "Deployment recovery marker target identity mismatch."
+    }
+    # Validate path syntax even if the current rules now exclude the path.
+    $null = Test-SKDeploymentExcluded -RelativePath $Record.RelativePath
+    if ($Record.RelativePath.Contains('\') -or
+        (Get-SKDeploymentRecoveryMarkerPath -RelativePath $Record.RelativePath) -cne $Path) {
+        throw "Deployment recovery marker path mismatch."
+    }
+    return $Record.RelativePath
+}
+
+function Get-SKDeploymentRecoveryPaths {
+    $StatePath = Resolve-SKDeploymentStatePath
+    $Parent = [IO.Path]::GetDirectoryName($StatePath)
+    $Prefix = [IO.Path]::GetFileName($StatePath) + '.recovery-'
+    foreach ($Item in Get-ChildItem -LiteralPath $Parent -Force -ErrorAction Stop) {
+        if ($Item.Name.StartsWith($Prefix, [StringComparison]::OrdinalIgnoreCase)) {
+            Read-SKDeploymentRecoveryMarker -Path $Item.FullName
+        }
+    }
+}
+
+function Set-SKDeploymentRecoveryMarker {
+    param ([Parameter(Mandatory)][string]$RelativePath)
+
+    $Path = Get-SKDeploymentRecoveryMarkerPath -RelativePath $RelativePath
+    if (Test-Path -LiteralPath $Path) {
+        if ((Read-SKDeploymentRecoveryMarker -Path $Path) -cne $RelativePath) {
+            throw "Deployment recovery marker identity mismatch."
+        }
+        return
+    }
+    $Record = [ordered]@{
+        RelativePath = $RelativePath
+        ProjectName = $script:DeploymentConfig.ProjectName
+        RemoteHost = $script:DeploymentConfig.Config.ssh.host
+        RemoteApplication = $script:DeploymentConfig.RemoteApplication
+    }
+    $Bytes = [Text.UTF8Encoding]::new($false).GetBytes(
+        ($Record | ConvertTo-Json -Compress) + "`n"
+    )
+    $Temp = Join-Path ([IO.Path]::GetDirectoryName($Path)) (
+        '.deployment-recovery-' + [guid]::NewGuid().ToString('N') + '.tmp'
+    )
+    $Created = $false
+    try {
+        $Stream = [IO.File]::Open($Temp, [IO.FileMode]::CreateNew,
+            [IO.FileAccess]::Write, [IO.FileShare]::None)
+        $Created = $true
+        try {
+            $Stream.Write($Bytes, 0, $Bytes.Length)
+            $Stream.Flush($true)
+        }
+        finally { $Stream.Dispose() }
+        $null = Resolve-SKDeploymentStatePath
+        [IO.File]::Move($Temp, $Path)
+        $Created = $false
+        if ((Read-SKDeploymentRecoveryMarker -Path $Path) -cne $RelativePath) {
+            throw "Deployment recovery marker verification failed."
+        }
+    }
+    finally {
+        if ($Created) { [IO.File]::Delete($Temp) }
+    }
+}
+
+function Clear-SKDeploymentRecoveryMarker {
+    param ([Parameter(Mandatory)][string]$RelativePath)
+
+    $Path = Get-SKDeploymentRecoveryMarkerPath -RelativePath $RelativePath
+    if ((Read-SKDeploymentRecoveryMarker -Path $Path) -cne $RelativePath) {
+        throw "Deployment recovery marker identity mismatch."
+    }
+    [IO.File]::Delete($Path)
+    if (Test-Path -LiteralPath $Path) {
+        throw "Deployment recovery marker removal failed."
     }
 }
 
@@ -3510,9 +3738,30 @@ function Get-SKDeploymentChanges {
     # Generate the current local application inventory.
     $Inventory = Get-SKDeploymentInventory
 
-    if (-not $Inventory.Success) {
+    # Isolate failed inventory paths. The root remains a fatal prerequisite.
+    # Do not deploy an unreadable directory or anything beneath it.
+    $BlockedPaths = [System.Collections.Generic.List[string]]::new()
+    foreach ($InventoryError in $Inventory.Errors) {
+        $ErrorPath = [string]$InventoryError.Path
+        if ([IO.Path]::IsPathRooted($ErrorPath)) {
+            $ErrorPath = [IO.Path]::GetRelativePath(
+                $Inventory.ApplicationRoot, $ErrorPath
+            )
+        }
+        $ErrorPath = $ErrorPath.Replace('\', '/')
+        if ([string]::IsNullOrWhiteSpace($ErrorPath) -or
+            $ErrorPath -eq '.' -or $ErrorPath -eq '..' -or
+            $ErrorPath.StartsWith('../', [StringComparison]::Ordinal)) {
+            throw "Application inventory error cannot be safely isolated."
+        }
+        $BlockedPaths.Add($ErrorPath)
+    }
 
-        throw "Application inventory contains $($Inventory.ErrorCount) error(s)."
+    $RecoveryPaths = [System.Collections.Generic.HashSet[string]]::new(
+        [StringComparer]::Ordinal
+    )
+    foreach ($Path in Get-SKDeploymentRecoveryPaths) {
+        $null = $RecoveryPaths.Add($Path)
     }
 
     $Changes = [System.Collections.Generic.List[object]]::new()
@@ -3529,12 +3778,28 @@ function Get-SKDeploymentChanges {
 
         $RelativePath = $Entry.RelativePath
 
+        $Blocked = $false
+        foreach ($BlockedPath in $BlockedPaths) {
+            if ($RelativePath -ieq $BlockedPath -or
+                $RelativePath.StartsWith(
+                    "$BlockedPath/", [StringComparison]::OrdinalIgnoreCase
+                )) {
+                $Blocked = $true
+                break
+            }
+        }
+        if ($Blocked) { continue }
+
         $null = $LocalPaths.Add($RelativePath)
 
         $Reason = $null
 
+        # A pending remote outcome overrides an otherwise matching state.
+        if ($RecoveryPaths.Contains($RelativePath)) {
+            $Reason = 'RECOVERY_PENDING'
+        }
         # Identify previously unsynchronized entries.
-        if (-not $State.Entries.ContainsKey($RelativePath)) {
+        elseif (-not $State.Entries.ContainsKey($RelativePath)) {
 
             $Reason = 'NEW'
 
@@ -3579,12 +3844,13 @@ function Get-SKDeploymentChanges {
         }
     }
 
-    # Identify locally deleted entries without deploying deletions.
-    foreach ($RelativePath in $State.Entries.Keys) {
-
-        if (-not $LocalPaths.Contains($RelativePath)) {
-
-            $Deleted.Add($RelativePath)
+    # Only a complete inventory can establish absence. Defer all deletion
+    # classification on a partial scan; never propagate remote deletions.
+    if ($Inventory.Success) {
+        foreach ($RelativePath in $State.Entries.Keys) {
+            if (-not $LocalPaths.Contains($RelativePath)) {
+                $Deleted.Add($RelativePath)
+            }
         }
     }
 
@@ -3616,8 +3882,11 @@ function Get-SKDeploymentChanges {
         DeletedCount         = $Deleted.Count
         Changes              = $OrderedChanges
         Deleted              = $Deleted.ToArray()
+        InventoryErrorCount  = $Inventory.ErrorCount
+        InventoryErrors      = $Inventory.Errors
+        DeletionScanComplete = $Inventory.Success
         DurationMilliseconds = $Timer.ElapsedMilliseconds
-        Success              = $true
+        Success              = $Inventory.Success
     }
 }
 
@@ -3649,107 +3918,149 @@ function Invoke-SKDeploymentReconciliation {
         [PSCustomObject]$State
     )
 
-    $Timer = [System.Diagnostics.Stopwatch]::StartNew()
+    $TransactionMutex = Enter-SKDeploymentTransactionLock
+    try {
 
-    # Identify outstanding synchronization changes.
-    $Comparison = Get-SKDeploymentChanges -State $State
+        $Timer = [System.Diagnostics.Stopwatch]::StartNew()
 
-    $Deployed = 0
-    $Skipped = 0
-    $Failed = 0
-
-    $Errors = [System.Collections.Generic.List[object]]::new()
-
-    if ($Comparison.ChangeCount -gt 0) {
-
-        Write-SKDeploymentLog `
-            -Message "Reconciliation started: $($Comparison.ChangeCount) pending changes."
-
-    }
-
-    foreach ($Change in $Comparison.Changes) {
-
-        $RelativePath = $Change.RelativePath
-
-        try {
-
-            Write-SKDeploymentLog `
-                -Message "RECONCILING | $($Change.Reason) | $RelativePath"
-
-            # Deploy the current local object.
-            $Result = Invoke-SKDeploymentWithRetry `
-                -RelativePath $RelativePath
-
-            if (-not $Result.Success) {
-
-                throw "Reconciliation deployment was unsuccessful."
-            }
-
-            switch -CaseSensitive ($Result.Status) {
-
-                'DEPLOYED' {
-
-                    # Persist verified deployment metadata.
-                    $null = Update-SKDeploymentState `
-                        -State $State `
-                        -DeploymentResult $Result
-
-                    $Deployed++
-
-                    Write-SKDeploymentLog `
-                        -Message "RECONCILED | $RelativePath" `
-                        -Level SUCCESS
-                }
-
-                'SKIPPED' {
-
-                    $Skipped++
-
-                    Write-SKDeploymentLog `
-                        -Message "RECONCILIATION-SKIPPED | $RelativePath | $($Result.Reason)"
-                }
-
-                default {
-
-                    throw "Unexpected reconciliation deployment status."
-                }
-            }
+        # Read the authoritative persisted state after acquiring the lock.
+        $null = Test-SKDeploymentState -State $State
+        if (Test-Path -LiteralPath (Resolve-SKDeploymentStatePath)) {
+            $Persisted = Get-SKDeploymentState
+            $State.Entries = $Persisted.Entries
+            $State.CreatedUtc = $Persisted.CreatedUtc
+            $State.UpdatedUtc = $Persisted.UpdatedUtc
         }
-        catch {
 
-            $Failed++
+        # Identify outstanding synchronization changes.
+        $Comparison = Get-SKDeploymentChanges -State $State
 
+        $Deployed = 0
+        $Skipped = 0
+        $Failed = 0
+
+        $Errors = [System.Collections.Generic.List[object]]::new()
+
+        # Report inventory failures independently of deployment failures.
+        foreach ($InventoryError in $Comparison.InventoryErrors) {
             $Errors.Add([PSCustomObject]@{
-                RelativePath = $RelativePath
-                Message      = $_.Exception.Message
+                RelativePath = $InventoryError.Path
+                Message      = $InventoryError.Message
+                Stage        = 'INVENTORY'
             })
-
             Write-SKDeploymentLog `
-                -Message "RECONCILIATION-FAILED | $RelativePath | $($_.Exception.Message)" `
+                -Message "INVENTORY-FAILED | $($InventoryError.Path) | $($InventoryError.Message)" `
                 -Level ERROR
         }
+
+        if ($Comparison.ChangeCount -gt 0) {
+
+            Write-SKDeploymentLog `
+                -Message "Reconciliation started: $($Comparison.ChangeCount) pending changes."
+
+        }
+
+        foreach ($Change in $Comparison.Changes) {
+
+            $RelativePath = $Change.RelativePath
+
+            try {
+
+                Write-SKDeploymentLog `
+                    -Message "RECONCILING | $($Change.Reason) | $RelativePath"
+
+                # Deploy the current local object.
+                $Result = Invoke-SKDeploymentWithRetry `
+                    -RelativePath $RelativePath `
+                    -TrackRecovery
+
+                if (-not $Result.Success) {
+
+                    throw "Reconciliation deployment was unsuccessful."
+                }
+
+                switch -CaseSensitive ($Result.Status) {
+
+                    'DEPLOYED' {
+
+                        # Persist verified deployment metadata.
+                        $null = Update-SKDeploymentState `
+                            -State $State `
+                            -DeploymentResult $Result
+
+                        $Deployed++
+
+                        Write-SKDeploymentLog `
+                            -Message "RECONCILED | $RelativePath" `
+                            -Level SUCCESS
+                    }
+
+                    'SKIPPED' {
+
+                        $Skipped++
+
+                        Write-SKDeploymentLog `
+                            -Message "RECONCILIATION-SKIPPED | $RelativePath | $($Result.Reason)"
+                    }
+
+                    default {
+
+                        throw "Unexpected reconciliation deployment status."
+                    }
+                }
+            }
+            catch {
+
+                $Failed++
+
+                $Errors.Add([PSCustomObject]@{
+                    RelativePath = $RelativePath
+                    Message      = $_.Exception.Message
+                })
+
+                Write-SKDeploymentLog `
+                    -Message "RECONCILIATION-FAILED | $RelativePath | $($_.Exception.Message)" `
+                    -Level ERROR
+
+                # A state replacement may have succeeded before an exception.
+                # Never continue with the stale in-memory entries. If loading
+                # fails, abort the pass without further remote mutations.
+                $Persisted = Get-SKDeploymentState
+                $State.Entries = $Persisted.Entries
+                $State.CreatedUtc = $Persisted.CreatedUtc
+                $State.UpdatedUtc = $Persisted.UpdatedUtc
+            }
+        }
+
+        $Timer.Stop()
+
+        if ($Comparison.ChangeCount -gt 0) {
+
+            Write-SKDeploymentLog `
+                -Message "Reconciliation completed: Deployed=$Deployed, Skipped=$Skipped, Failed=$Failed."
+
+        }
+
+        return [PSCustomObject]@{
+            CandidateCount       = $Comparison.ChangeCount
+            DeployedCount        = $Deployed
+            SkippedCount         = $Skipped
+            FailedCount          = $Failed
+            UnchangedCount       = $Comparison.UnchangedCount
+            DeletedCount         = $Comparison.DeletedCount
+            StateEntryCount      = $State.Entries.Count
+            InventoryErrorCount  = $Comparison.InventoryErrorCount
+            DeletionScanComplete = $Comparison.DeletionScanComplete
+            Errors               = $Errors.ToArray()
+            DurationMilliseconds = $Timer.ElapsedMilliseconds
+            Scope                = 'RECONCILIATION_PASS'
+            RemoteAuditPerformed = $false
+            Success              = ($Failed -eq 0 -and $Skipped -eq 0 -and $Comparison.Success)
+        }
     }
-
-    $Timer.Stop()
-
-    if ($Comparison.ChangeCount -gt 0) {
-
-        Write-SKDeploymentLog `
-            -Message "Reconciliation completed: Deployed=$Deployed, Skipped=$Skipped, Failed=$Failed."
-
-    }
-
-    return [PSCustomObject]@{
-        CandidateCount       = $Comparison.ChangeCount
-        DeployedCount        = $Deployed
-        SkippedCount         = $Skipped
-        FailedCount          = $Failed
-        UnchangedCount       = $Comparison.UnchangedCount
-        DeletedCount         = $Comparison.DeletedCount
-        StateEntryCount      = $State.Entries.Count
-        Errors               = $Errors.ToArray()
-        DurationMilliseconds = $Timer.ElapsedMilliseconds
-        Success              = ($Failed -eq 0)
+    finally {
+        try { $TransactionMutex.ReleaseMutex() }
+        finally { $TransactionMutex.Dispose() }
     }
 }
 
@@ -3803,9 +4114,54 @@ function Get-SKDeploymentVersion {
     return $Version
 }
 
+# Acquire the same workspace-wide mutex used by the watcher. The mutex is
+# reentrant on the owning thread, so nested synchronous calls are safe.
+function Enter-SKDeploymentTransactionLock {
+    if ($null -eq $script:DeploymentConfig) {
+        throw "Deployment module has not been initialized."
+    }
+    $Identity = [IO.Path]::GetFullPath(
+        $script:DeploymentConfig.WorkspaceRoot
+    ).TrimEnd('\', '/').ToUpperInvariant()
+    $Hash = [Convert]::ToHexString(
+        [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Identity))
+    )
+    $Mutex = [Threading.Mutex]::new($false, "Global\SKDeployment-$Hash")
+    try {
+        $Acquired = $false
+        try { $Acquired = $Mutex.WaitOne(0) }
+        catch [Threading.AbandonedMutexException] { $Acquired = $true }
+        if (-not $Acquired) {
+            throw "Another deployment operation owns the workspace lock. Stop the watcher before manual operations."
+        }
+        return $Mutex
+    }
+    catch {
+        $Mutex.Dispose()
+        throw
+    }
+}
+
+# Hold the lock around a complete synchronous manual transaction, including
+# state loading, tracked deployment and state persistence. Do not start jobs
+# or asynchronous operations inside this transaction.
+function Invoke-SKDeploymentTransaction {
+    [CmdletBinding()]
+    param ([Parameter(Mandatory)][scriptblock]$Operation)
+    $TransactionMutex = Enter-SKDeploymentTransactionLock
+    try {
+        & $Operation
+    }
+    finally {
+        try { $TransactionMutex.ReleaseMutex() }
+        finally { $TransactionMutex.Dispose() }
+    }
+}
+
 # Export public module functions.
 Export-ModuleMember -Function @(
     'Initialize-SKDeployment'
+    'Invoke-SKDeploymentTransaction'
     'Write-SKDeploymentLog'
     'Test-SKDeploymentExcluded'
     'Resolve-SKDeploymentLocalPath'

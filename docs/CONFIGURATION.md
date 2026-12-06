@@ -83,7 +83,7 @@ The deployment runtime must be able to read owner-only files (`600`) and travers
 | `maxRetries` | Integer | `3` | Additional attempts after the initial deployment attempt. Three means four total attempts. Use a nonnegative integer. |
 | `retryDelaySeconds` | Integer | `5` | Delay in seconds between failed attempts. Keep a positive delay to avoid aggressive retries. |
 
-Retries attempt deployment again using current local contents. An exhausted retry sequence does not mark the file as synchronized. Later reconciliation can recover outstanding changes.
+Retries attempt deployment again using current local contents. An exhausted retry sequence does not mark the file as synchronized. Later reconciliation can recover outstanding changes, including marked paths whose local checksum matches old state. Preserve recovery markers along with the state; do not reuse them for a different target.
 
 Local renames can deploy the new path while retaining the old remote path. Remove obsolete remote objects deliberately, after reviewing dependencies and backups. The tool does not synchronize deletions or resolve file-to-directory conflicts by deleting remote objects.
 
@@ -95,7 +95,7 @@ Local renames can deploy the new path while retaining the old remote path. Remov
 | `debounceMilliseconds` | Integer | `1000` | Delay after the latest event for a path before processing it. Accepted range: 100-60000 milliseconds. Consolidates events from editor saves. |
 | `reconciliationIntervalSeconds` | Integer | `60` | Time between reconciliation cycles, measured after completion of the previous cycle. Minimum: 1 second. Short intervals increase local inventory and hashing activity. |
 
-Startup reconciliation is performed whenever the watcher is started with `-EnableDeployment`. It compares eligible local entries against persisted state and deploys differences rather than unconditionally uploading all files. Periodic reconciliation waits for the pending event queue to be empty, so the interval is not a guaranteed maximum recovery time.
+Startup reconciliation is performed whenever the watcher is started with `-EnableDeployment`. It compares eligible local entries against persisted state and deploys differences rather than unconditionally uploading all files. Periodic reconciliation does not wait for an empty pending event queue. Active deployment and retry operations remain sequential, so the interval is not a guaranteed maximum recovery time. Failed automatic deployments and buffer overflow request reconciliation; fatal watcher errors stop monitoring until restarted.
 
 Without `-EnableDeployment`, the watcher reports eligible filesystem events but does not perform automatic deployment or reconciliation. VS Code automatic task activation is controlled separately by `.vscode/tasks.json` and the application-level `task.allowAutomaticTasks` setting; see the README for the security implications.
 
@@ -105,7 +105,7 @@ Both properties are arrays of strings. Review them before establishing the first
 
 ### `directories`
 
-Directory names and application-relative directory paths to exclude. A single directory name can match at any depth; a nested path such as `storage/cache` is relative to the application root. Use forward slashes.
+Directory names and application-relative directory paths to exclude. Matching is conservative and not type-aware: a regular file matching a directory rule is also excluded. A single directory name can match at any depth; a nested path such as `storage/cache` is relative to the application root. Use forward slashes.
 
 | Default entry | Purpose |
 | --- | --- |
@@ -118,7 +118,7 @@ Directory names and application-relative directory paths to exclude. A single di
 
 ### `files`
 
-Filename patterns matched case-insensitively using wildcard matching. These are filename patterns, not regular expressions.
+Filename patterns matched case-insensitively using wildcard matching against every path component, including ancestors. These are wildcard patterns, not regular expressions. A matching directory excludes its entire subtree: `example.db/nested/data.txt` is excluded by `*.db`, while `example.db.php/data.txt` is allowed by that pattern.
 
 | Default entry | Purpose |
 | --- | --- |
@@ -140,7 +140,7 @@ Filename patterns matched case-insensitively using wildcard matching. These are 
 
 For example, a project that stores private keys and credentials in its application tree should add suitable exclusions such as `*.pem`, `*.key` or specific credential filenames. Prefer keeping secrets outside the monitored tree entirely. The repository's `.gitignore` does not control deployment eligibility. Likewise, deployment exclusions do not prevent files from being committed to Git.
 
-Changing exclusions can invalidate previously recorded state entries. Stop the watcher, preserve state and review the baseline before changing exclusion rules. Excluding a path does not remove any copies already deployed remotely.
+Changing exclusions can invalidate previously recorded state entries. Stop the watcher, preserve state and recovery markers and review the baseline before changing exclusion rules. Existing state containing newly excluded entries is rejected; there is no automatic migration. Excluding a path does not remove any copies already deployed remotely.
 
 ## Fixed implementation behavior
 
@@ -152,6 +152,9 @@ These are not configuration properties in the initial package:
 | Remote directory mode | `700` |
 | Startup reconciliation | Enabled when automatic deployment is enabled |
 | State schema version | `1` |
+| Recovery markers | Separate per-path JSON files beside configured state; managed operations only |
+| Transaction lock | One workspace on one Windows computer; immediate contention rejection |
+| Partial inventory | Safe independent candidates processed; deletion scan deferred |
 | Integrity algorithm | SHA-256 |
 | Synchronization direction | Local to remote only |
 | Automatic deletion propagation | Not supported |
@@ -191,4 +194,4 @@ This checks JSON syntax and the module's local initialization and state-path req
 
 ## Validation scope
 
-The default configuration and local initializer were exercised on Windows with PowerShell 7.7.0. The deployment engine was previously exercised against Android Termux, including verified transfers, retries and network outage recovery. Other Linux remote environments require compatibility testing. The recommendations in this reference are intended to preserve the validated defaults; they do not imply that every possible combination of settings has been tested.
+The default configuration and local initializer were exercised on Windows with PowerShell 7.7.0. The deployment engine was previously exercised against Android Termux, including verified transfers, retries and network outage recovery. Targeted conventional Linux validation also passed using a Debian-based Docker container on WSL2, including staged hard-link rejection. Other remote environments require compatibility testing. The recommendations in this reference are intended to preserve the validated defaults; they do not imply that every possible combination of settings has been tested.
