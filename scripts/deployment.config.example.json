@@ -1,0 +1,62 @@
+{
+    "projectName": "My Project",
+    "ssh": {
+        "host": "my-deployment-host",
+        "batchMode": true,
+        "strictHostKeyChecking": true,
+        "connectTimeoutSeconds": 10,
+        "serverAliveIntervalSeconds": 5,
+        "serverAliveCountMax": 3,
+        "commandTimeoutSeconds": 30,
+        "transferTimeoutSeconds": 120,
+        "transferBandwidthLimitKbps": 0
+    },
+    "paths": {
+        "localApplication": "webapp",
+        "localStaging": "tmp/sync-state/staging",
+        "localLogs": "tmp/sync-logs",
+        "localState": "tmp/sync-state/deployment-state.json",
+        "remoteApplication": "/home/deploy/webapp",
+        "remoteStaging": "/home/deploy/deployment-staging"
+    },
+    "deployment": {
+        "verifyChecksum": true,
+        "atomicReplacement": true,
+        "createDirectories": true,
+        "propagateDeletions": false,
+        "maxRetries": 3,
+        "retryDelaySeconds": 5
+    },
+    "watcher": {
+        "includeSubdirectories": true,
+        "debounceMilliseconds": 1000,
+        "reconciliationIntervalSeconds": 60
+    },
+    "exclusions": {
+        "directories": [
+            ".git",
+            ".vscode",
+            "logs",
+            "storage/cache",
+            "storage/sessions",
+            "storage/uploads"
+        ],
+        "files": [
+            ".gitignore",
+            ".env",
+            ".env.*",
+            "*.sqlite",
+            "*.sqlite-*",
+            "*.sqlite3",
+            "*.sqlite3-*",
+            "*.db",
+            "*.db-*",
+            "*.log",
+            "*.tmp",
+            "*.sync-tmp",
+            "*.bak",
+            "*.swp",
+            "*~"
+        ]
+    }
+}

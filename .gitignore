@@ -14,6 +14,9 @@
 # Project-specific deployment configuration
 /scripts/deployment.config.json
 
+# Original project-specific verification scripts
+/archive/original-tests/
+
 # Environment configuration and credentials
 .env
 .env.*
@@ -31,3 +34,5 @@ Desktop.ini
 
 # macOS system files
 .DS_Store
+# Private integration testing configuration
+/scripts/tests/integration/integration.config.json
