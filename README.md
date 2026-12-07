@@ -23,6 +23,7 @@ The project originated from a real application development environment running o
 - [Updating and removing the utility](#updating-and-removing-the-utility)
 - [Limitations](#limitations)
 - [AI-assisted development](#ai-assisted-development)
+- [Project maintenance and contributions](#project-maintenance-and-contributions)
 - [License](#license)
 
 ## Features
@@ -550,6 +551,10 @@ This project was designed and developed with the assistance of artificial intell
 AI was used to assist with architecture, implementation, documentation, troubleshooting and testing. Project direction, technical decisions, implementation validation and real-world testing are managed by the project maintainer.
 
 AI assistance does not replace independent code review, security assessment or validation in the intended deployment environment.
+
+## Project maintenance and contributions
+
+See the [security policy](SECURITY.md) for vulnerability reporting, [contribution guidelines](CONTRIBUTING.md) for proposed changes, and [roadmap](docs/ROADMAP.md) for future development candidates. The roadmap is not a release schedule or support guarantee.
 
 ## License
 

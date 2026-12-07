@@ -105,7 +105,7 @@ For every development task:
 9. Include the version change in the Git commit.
 10. Report the previous version, new version and classification in the task summary.
 
-Apply only one version increment per release.
+Apply only one version increment per release. Repository-only governance and planning documentation may be committed without creating a new package release; record notable changes under Unreleased in CHANGELOG.md and preserve existing release tags.
 
 When multiple changes are included in the same release, use the highest applicable classification.
 
@@ -203,6 +203,8 @@ Maintain the following files:
 - docs/TESTING.md
 - docs/ROADMAP.md
 - docs/RELIABILITY-AUDIT.md
+- SECURITY.md
+- CONTRIBUTING.md
 
 Update documentation when implementation changes affect:
 
