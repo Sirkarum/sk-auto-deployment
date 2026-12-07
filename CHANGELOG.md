@@ -7,6 +7,12 @@ This project follows Semantic Versioning (SemVer).
 
 ## [Unreleased]
 
+### Documentation
+
+- Add security reporting and contribution guidelines.
+- Expand the development roadmap with priorities and proposed completion criteria.
+- Link repository maintenance documentation from the README.
+
 ## [1.0.0]
 
 Initial public release of SK Auto Deployment.
